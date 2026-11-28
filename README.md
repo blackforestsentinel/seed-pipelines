@@ -52,6 +52,9 @@ extends:
     #   - script: npm run lint
     #     displayName: Lint
     #     workingDirectory: frontend
+    # extraDeploySteps:                           # eigene Skripte nach dem Deploy, siehe unten
+    #   - displayName: Worker umstellen
+    #     script: az containerapp update ...
     # treatWarningsAsErrors: false                # Warnungen nicht als Fehler, siehe Prüfungen im Build
 ```
 
@@ -62,7 +65,7 @@ extends:
 | `build` | Ein Job: Abgleich mit `project.yaml` (Projektname, `hosting.staticWebApp: none` passend zu `frontend: false`), der Hinweis auf veraltetes Seed, `terraform fmt` und `validate`, der Terraform-Sicherheitsscan, die eigenen Schritte aus `preBuildSteps`, die Prüfungen im Build (offene `TODO(onboarding)`, Formatierung, NuGet- und npm-Pakete; siehe Prüfungen im Build), `dotnet build` mit Warnungen als Fehler, `dotnet test` und `dotnet publish` der API samt OpenAPI-Dokument als Artefakt `openapi` (mit `Bfs.Seed.OpenApi`), `npm test` und `npm run build` des Frontends (nur mit Frontend), mit `extension` Build, Tests und Manifest-Prüfung der Browser-Erweiterung, danach die eigenen Schritte aus `extraBuildSteps`; im PR-Lauf zusätzlich der Secret-Scan |
 | `plan_<env>` | `terraform plan` gegen den Remote-State `<project>/<env>.tfstate`; merkt sich, ob sich die Infrastruktur ändert. Bei Änderungen liegt der Plan neben dem State (siehe Plan neben dem State), ohne Änderungen kommen die Outputs als Artefakt `tfoutputs_<env>`. Mit `features.customConnector` prüft danach der Job `connector_check`, ob die neue OpenAPI-Definition Flows bricht (siehe Prüfung des Custom Connectors) |
 | `apply_<env>` | Nur bei Änderungen: Deployment-Job auf das Environment `<project>-<env>` (dort hängt die Freigabe), `terraform apply` des geprüften Plans, danach die Outputs als Artefakt `tfoutputs_<env>` |
-| `deploy_<env>` | Deployment-Job auf das Environment `<project>-<env>-app`, ohne Checkout (außer mit `extension.signing`) und ohne `terraform init`: Outputs aus `tfoutputs_<env>`, `config.json` aus dem Output `frontend_config`, `__API_ORIGIN__` in der CSP ersetzen, Function und Static Web App deployen, Status eigener Domains melden, Smoke-Test, mit `features.customConnector` der Custom Connector, mit `extension` das Paket der Browser-Erweiterung als Artefakt `extension_<env>`, mit `extension.signing` zusätzlich signiert und im Projekt-Storage veröffentlicht (Artefakt `extension_release_<env>`) |
+| `deploy_<env>` | Deployment-Job auf das Environment `<project>-<env>-app`, ohne Checkout (außer mit `extension.signing`) und ohne `terraform init`: Outputs aus `tfoutputs_<env>`, `config.json` aus dem Output `frontend_config`, `__API_ORIGIN__` in der CSP ersetzen, Function und Static Web App deployen, Status eigener Domains melden, Smoke-Test, mit `features.customConnector` der Custom Connector, mit `extension` das Paket der Browser-Erweiterung als Artefakt `extension_<env>`, mit `extension.signing` zusätzlich signiert und im Projekt-Storage veröffentlicht (Artefakt `extension_release_<env>`). Mit `extraDeploySteps` folgt ein zweiter Job `extra` mit den eigenen Skripten des Projekts (siehe Eigene Schritte nach dem Deploy) |
 
 Ohne Infrastruktur-Änderungen entfällt `apply_<env>` samt Freigabe. Ein Plan, der nur Ressourcen im State verschiebt (`moved`-Blöcke nach einem Update von seed-terraform), zählt nicht als Änderung: Terraform wiederholt die Verschiebung bei jedem Plan und speichert sie mit dem nächsten echten Apply. `deploy_<env>` lässt sich nach einem Fehler einzeln neu starten, weil sie keinen Plan anwendet. Scheitert `apply_<env>` an einem veralteten Plan, braucht es einen neuen Lauf.
 
@@ -92,7 +95,7 @@ Liegt `.terraform.lock.hcl` im Ordner `infra` (seed-template legt sie an), läuf
 
 ### PR-Validierung
 
-Läufe mit `Build.Reason` `PullRequest` (ausgelöst von der Branch-Policy auf `main`, die `seed-scaffold` anlegt und `Initialize-SeedProject.ps1` nach dem Umschalten setzt) bestehen nur aus `build`: Build, Tests, die Prüfungen im Build (unten), `terraform fmt` und `validate` ohne Backend, der Terraform-Sicherheitsscan, der Hinweis auf veraltetes Seed und ein Secret-Scan. Plan, Apply und Deploy entstehen gar nicht erst, der Lauf braucht also weder die Azure-Service-Connection noch Environments. Es bleibt bei einer Pipeline-Definition je Projekt; eine zweite bräuchte eigene Freigaben für Environments und Service Connection. `pr: none` im Projekt bleibt stehen: In Azure Repos startet die Branch-Policy PR-Läufe, nicht der Trigger.
+Läufe mit `Build.Reason` `PullRequest` (ausgelöst von der Branch-Policy auf `main`, die `seed-scaffold` anlegt und `Initialize-SeedProject.ps1` nach dem Umschalten setzt) bestehen nur aus `build`: Build, Tests, die Prüfungen im Build (unten), `terraform fmt` und `validate` ohne Backend, der Terraform-Sicherheitsscan, der Hinweis auf veraltetes Seed und ein Secret-Scan. Plan, Apply und Deploy entstehen gar nicht erst, der Lauf braucht also weder die Azure-Service-Connection noch Environments. Das gilt auch für die eigenen Skripte nach dem Deploy (`extraDeploySteps`): Der PR-Lauf prüft nur ihre Form, ausgeführt werden sie dort nie. Es bleibt bei einer Pipeline-Definition je Projekt; eine zweite bräuchte eigene Freigaben für Environments und Service Connection. `pr: none` im Projekt bleibt stehen: In Azure Repos startet die Branch-Policy PR-Läufe, nicht der Trigger.
 
 Mit `validationOnly: true` läuft dieselbe Prüfung ohne PR, etwa um sie von Hand nachzustellen.
 
@@ -242,7 +245,61 @@ extends:
 - **Reihenfolge:** nach `dotnet test`/`dotnet publish` und nach `npm test`/`npm run build` des Frontends, vor dem Veröffentlichen des Artefakts `web`. Was ein Schritt nach `<frontendPath>/dist` legt, wird also mit der Static Web App ausgeliefert. Die Abhängigkeiten des Frontends (`node_modules`) sind dann schon installiert, Node und das .NET SDK ebenso.
 - **PR-Lauf:** Die Schritte laufen auch im PR-Lauf und mit `validationOnly`; eine Prüfung hier hält also den PR auf.
 - **Arbeitsverzeichnis** ist der Checkout, je Schritt änderbar mit `workingDirectory`.
-- **Rechte:** Der Build-Job hat keine Azure-Service-Connection und keine Secrets. Schritte, die etwas in Azure brauchen, gehören nicht in den Build.
+- **Rechte:** Der Build-Job hat keine Azure-Service-Connection und keine Secrets. Schritte, die etwas in Azure brauchen, gehören nicht in den Build, sondern hinter den Deploy (nächster Abschnitt).
+
+### Eigene Schritte nach dem Deploy
+
+Manche Projekte haben neben Function und Static Web App etwas, das mit jedem Deploy mitgehen muss und das Terraform bewusst der Pipeline überlässt: eine Container App, die auf das Image dieses Laufs wechselt, Stammdaten, die nachgezogen werden, ein Cache, der geleert wird. Dafür gibt es `extraDeploySteps`: Skripte, die je Umgebung nach dem App-Deploy laufen, angemeldet mit der Identität der Umgebung.
+
+```yaml
+extends:
+  template: templates/web-app.yml@seed
+  parameters:
+    # ...
+    extraBuildSteps:
+      # Was die Skripte nach dem Deploy brauchen, legt der Build als Artefakt ab (im PR-Lauf nicht)
+      - ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+          - bash: |
+              mkdir -p "$(Build.ArtifactStagingDirectory)/worker-image"
+              echo "ghcr.io/example/worker:$(Build.SourceVersion)" > "$(Build.ArtifactStagingDirectory)/worker-image/image.txt"
+            displayName: Image-Name festhalten
+          - publish: $(Build.ArtifactStagingDirectory)/worker-image
+            artifact: worker-image
+            displayName: Artefakt worker-image
+    extraDeployArtifacts:
+      - worker-image
+    extraDeploySteps:
+      - displayName: Worker auf das neue Image umstellen
+        timeoutInMinutes: 10                      # optional
+        script: |
+          image="$(cat "$SEED_ARTIFACTS_DIR/worker-image/image.txt")"
+          rg="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["resource_group_name"])' "$SEED_OUTPUTS_FILE")"
+          az containerapp update -g "$rg" -n "ca-$SEED_PROJECT-$SEED_ENVIRONMENT-worker" --image "$image" -o none
+```
+
+Jeder Eintrag hat `displayName` und `script` (bash), optional `timeoutInMinutes`. Das Template führt `script` mit `set -euo pipefail` als `AzureCLI@2` aus; `az` ist dabei mit der Service Connection der Umgebung angemeldet (`environments[].serviceConnection`, sonst `serviceConnection`). Die Skripte bekommen:
+
+| Variable | Inhalt |
+| --- | --- |
+| `SEED_PROJECT`, `SEED_ENVIRONMENT` | Projektname und Umgebung des Jobs, etwa `kundenportal` und `prod` |
+| `SEED_OUTPUTS_FILE` | Terraform-Outputs der Umgebung als JSON (`outputs.json` aus `tfoutputs_<env>`, ohne sensible Outputs) |
+| `SEED_PROJECT_YAML` | `project.yaml` des Laufs |
+| `SEED_ARTIFACTS_DIR` | Ordner der geladenen Artefakte; jedes aus `extraDeployArtifacts` liegt unter `$SEED_ARTIFACTS_DIR/<name>` |
+
+- **Reihenfolge:** ein eigener Job `extra` in `deploy_<env>`, nach dem Job `deploy`, also erst, wenn Function und Static Web App ausgerollt sind und der Smoke-Test den Stand dieses Laufs bestätigt hat (danach auch Custom Connector und Browser-Erweiterung). Die Einträge laufen in der Reihenfolge der Liste. Scheitert einer, scheitert die Stage, und die nächste Umgebung beginnt nicht; Function und Static Web App dieser Umgebung sind dann schon neu.
+- **Neustart:** „Rerun failed jobs“ an `deploy_<env>` wiederholt nur den Job `extra`, ohne die App erneut auszurollen. Skripte deshalb so schreiben, dass ein zweiter Lauf nichts kaputt macht.
+- **PR-Lauf:** In PR-Läufen und mit `validationOnly` entsteht der Job nicht, wie die ganze Stage. Der Build-Job prüft dort nur die Form der Parameter („Eigene Deploy-Schritte prüfen“, auch im PR-Lauf): Liste, `displayName`, `script`, keine weiteren Schlüssel, gültige Artefaktnamen. Ein Tippfehler fällt so im Pull Request auf und nicht erst, wenn die erste Umgebung schon ausgerollt ist.
+- **Artefakte statt Checkout:** Der Job checkt nichts aus. Er lädt `tfoutputs_<env>` und die Artefakte aus `extraDeployArtifacts`; ausgeführt wird also, was in der Pipeline-Datei des Laufs steht und was der Build dieses Laufs abgelegt hat. Ein längeres Skript oder Daten veröffentlicht ein Schritt aus `extraBuildSteps` als Artefakt (`publish`); im PR-Lauf lässt das Projekt ihn weg, wie im Beispiel.
+- **Laufzeit:** ein weiterer Job je Umgebung, also ein weiterer Agent-Start; ohne den Parameter ändert sich an der Pipeline nichts.
+
+**Rechte und Grenzen.** Die Skripte laufen mit der Deployment-Identität der Umgebung und können damit alles, was `terraform apply` dort kann. Das ist gewollt, und es ist der Grund für die Einschränkungen:
+
+- **Welche Service Connection ein Skript bekommt, legt das Template fest**, nicht das Projekt: die der Umgebung, in der der Job läuft. Deshalb ist der Parameter keine `stepList` wie `extraBuildSteps`, sondern eine Liste von Skripten. In einer `stepList` wählte jeder Task seine Service Connection selbst, etwa die von prod im Job für dev, vorbei an der Freigabe von prod. Tasks, `env`, `condition`, Secure Files und Variablengruppen gibt es in diesen Einträgen nicht; der Build bricht bei einem unbekannten Schlüssel ab.
+- **Schutz wie beim übrigen Deploy:** An der Service Connection hängen Branch-Prüfung und Required template (siehe [Tenant-Onboarding](#tenant-onboarding)), der Job gehört zum Environment `<project>-<env>-app` und damit zu dessen Freigabe. Azure DevOps wertet Prüfungen je Stage einmal aus; eine zweite Freigabe entsteht nicht. Die Skripte stehen in `azure-pipelines.yml` des Projekts und kommen mit der Branch-Policy nur per Pull Request nach `main`. Wer dort Pull Requests freigibt, entscheidet also auch darüber, was mit der Identität der Umgebung läuft. Das galt schon für `infra/`; mit `extraDeploySteps` gilt es ausdrücklich auch für Skripte in der Pipeline-Datei.
+- **Eigener Job, frischer Agent:** Der Job `deploy` hält das Deployment-Token der Static Web App und das Kudu-Token als geheime Variablen und mit `extension.signing` den Signaturschlüssel als Datei. Im Job `extra` gibt es nichts davon.
+- **Kein Ersatz für Terraform:** Ressourcen, Rollen und Einstellungen gehören nach `infra/`. Was ein Skript an einer Ressource ändert, die Terraform verwaltet, setzt der nächste Apply zurück, oder es steht in jedem Plan als Änderung und verlangt dann bei jedem Lauf eine Freigabe. Ein Skript ändert deshalb nur, was das Projekt in Terraform ausdrücklich der Pipeline überlässt (`lifecycle { ignore_changes = [...] }`, etwa das Image einer Container App), und Daten.
+- **Keine Secrets über diesen Weg:** Die Skripte bekommen keine geheimen Variablen. Braucht eines ein Secret, liest es den Wert zur Laufzeit mit der Identität, etwa aus dem Key Vault der Umgebung, und gibt ihn nicht aus. Ein Zugang zu einem Dienst außerhalb von Azure (etwa das Schreibrecht an einer Container-Registry) gehört nicht hierher: Images baut und veröffentlicht der Build, der Deploy setzt nur, was es schon gibt.
+- **Ausgaben fremder Dienste** nur bereinigt ins Log: Der Agent führt `##vso[...]` in jeder Zeile aus (wie in den Skripten des Templates, Funktion `clean`).
 
 ### Prüfungen im Build
 
@@ -421,6 +478,18 @@ $common = @{
   -ExpectDeploySteps 'Browser-Erweiterung packen', 'seed-pipelines auschecken (Skript der Erweiterung)', `
     'Signaturschlüssel der Erweiterung', 'Erweiterung signieren und veröffentlichen', `
     "Artefakt extension_$($common.Replace.ENVIRONMENT)", "Artefakt extension_release_$($common.Replace.ENVIRONMENT)"
+# Eigene Skripte nach dem Deploy: Prüfung der Form im Build, Job extra nach dem Job deploy
+./tests/preview/Invoke-SeedPipelinePreview.ps1 @common -YamlPath tests/preview/extra-deploy-steps.yml `
+  -ExpectBuildSteps 'project.yaml abgleichen', 'Eigene Deploy-Schritte prüfen', 'Seed-Versionen prüfen', `
+    'npm run build', 'Artefakt worker-image (Beispiel)', 'Artefakt web' `
+  -ExpectDeploySteps 'Smoke-Test API', 'Custom Connector', 'Container App umstellen (Beispiel)', `
+    'Bereitschaft abwarten (Beispiel)' `
+  -ExpectText 'SEED_PROJECT_YAML'
+# Dasselbe als Prüflauf: die Prüfung der Form bleibt, der Job extra und das Artefakt entstehen nicht
+./tests/preview/Invoke-SeedPipelinePreview.ps1 @common -YamlPath tests/preview/extra-deploy-steps.yml `
+  -TemplateParameters @{ validationOnly = 'true' } `
+  -ExpectBuildSteps 'Eigene Deploy-Schritte prüfen', 'dotnet test' `
+  -AbsentBuildSteps 'Artefakt worker-image (Beispiel)' -AbsentText 'SEED_PROJECT_YAML'
 # Prüfung des Custom Connectors: nach terraform plan der Job connector_check, vor jeder Freigabe
 ./tests/preview/Invoke-SeedPipelinePreview.ps1 @common -YamlPath tests/preview/custom-connector.yml `
   -TemplateParameters @{ allowBreakingConnectorChanges = 'true' } `
