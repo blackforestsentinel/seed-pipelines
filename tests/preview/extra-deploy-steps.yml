@@ -1,0 +1,62 @@
+# Vorschau-Beispiel: eigene Skripte nach dem App-Deploy (extraDeploySteps, extraDeployArtifacts).
+# Erwartet: im Build „Eigene Deploy-Schritte prüfen“ nach „project.yaml abgleichen“ und das Artefakt
+# des Beispiels vor dem Artefakt web; in deploy_<umgebung> nach den Schritten des Jobs deploy
+# (Smoke-Test, Custom Connector) die beiden eigenen Schritte im Job extra, als AzureCLI@2 mit der
+# Service Connection der Umgebung. Mit -TemplateParameters @{ validationOnly = 'true' } bleibt nur die
+# Prüfung im Build: keine Stage deploy_<umgebung>, und der Skripttext der eigenen Schritte steht nur
+# noch als JSON in der Umgebung des Prüfschritts.
+# Platzhalter: __PROJECT__ und __ENVIRONMENT__ (die Environments <projekt>-<umgebung> und
+# <projekt>-<umgebung>-app müssen im Projekt existieren), __SERVICE_CONNECTION__ (ebenso),
+# __GITHUB_CONNECTION__.
+trigger: none
+pr: none
+
+parameters:
+  - name: validationOnly
+    type: boolean
+    default: false
+
+resources:
+  repositories:
+    - repository: seed
+      type: github
+      name: blackforestsentinel/seed-pipelines
+      ref: refs/heads/main
+      endpoint: __GITHUB_CONNECTION__
+
+extends:
+  template: templates/web-app.yml@seed
+  parameters:
+    project: __PROJECT__
+    serviceConnection: __SERVICE_CONNECTION__
+    terraformState:
+      resourceGroup: rg-preview
+      storageAccount: stpreview
+      container: tfstate
+    environments:
+      - name: __ENVIRONMENT__
+    validationOnly: ${{ parameters.validationOnly }}
+    smokeTest:
+      protectedPath: api/me
+    extraBuildSteps:
+      # Was die eigenen Deploy-Schritte brauchen, legt der Build als Artefakt ab; im PR-Lauf und mit
+      # validationOnly nicht (Artefakte entstehen dort auch sonst keine).
+      - ${{ if not(or(eq(variables['Build.Reason'], 'PullRequest'), parameters.validationOnly)) }}:
+          - bash: |
+              mkdir -p "$(Build.ArtifactStagingDirectory)/worker-image"
+              echo "registry.example.org/worker:$(Build.SourceVersion)" > "$(Build.ArtifactStagingDirectory)/worker-image/image.txt"
+            displayName: Image-Name festhalten (Beispiel)
+          - publish: $(Build.ArtifactStagingDirectory)/worker-image
+            artifact: worker-image
+            displayName: Artefakt worker-image (Beispiel)
+    extraDeployArtifacts:
+      - worker-image
+    extraDeploySteps:
+      - displayName: Container App umstellen (Beispiel)
+        timeoutInMinutes: 10
+        script: |
+          image="$(cat "$SEED_ARTIFACTS_DIR/worker-image/image.txt")"
+          rg="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["resource_group_name"])' "$SEED_OUTPUTS_FILE")"
+          echo "Beispiel: az containerapp update -g $rg -n ca-$SEED_PROJECT-$SEED_ENVIRONMENT-worker --image $image"
+      - displayName: Bereitschaft abwarten (Beispiel)
+        script: echo "Beispiel für $SEED_ENVIRONMENT"

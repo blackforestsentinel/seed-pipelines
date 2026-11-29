@@ -11,13 +11,15 @@
 #                 features.customConnector der Custom Connector der Power Platform, mit
 #                 extension das Paket der Browser-Erweiterung für diese Umgebung, mit
 #                 extension.signing als CRX signiert und für verwaltete Geräte veröffentlicht
-#                 (Environment <project>-<env>-app, lässt sich einzeln neu starten)
+#                 (Environment <project>-<env>-app, lässt sich einzeln neu starten); mit
+#                 extraDeploySteps danach der Job extra mit den eigenen Skripten des Projekts
 # Mit frontend: false (Projekt ohne Frontend) entfallen alle Schritte der Static Web App.
 #
 # PR-Läufe (Build.Reason PullRequest, ausgelöst von der Branch-Policy) und Läufe mit
 # validationOnly: true bestehen nur aus Build und Tests samt Secret-Scan: kein Plan, kein
 # Deploy, keine Service Connection. Eigene Schritte im Build (preBuildSteps, extraBuildSteps)
-# laufen in beiden Fällen mit, ebenso Build und Tests der Browser-Erweiterung (extension).
+# laufen in beiden Fällen mit, ebenso Build und Tests der Browser-Erweiterung (extension). Eigene
+# Schritte nach dem Deploy (extraDeploySteps) laufen dort nie; der Build prüft nur ihre Form.
 
 parameters:
   # Projektname, muss mit project.yaml übereinstimmen. Daraus entstehen die Namen der
@@ -100,6 +102,33 @@ parameters:
   # Scheitert ein Schritt, scheitert der Build. Die Schritte bekommen keine Service Connection.
   - name: extraBuildSteps
     type: stepList
+    default: []
+
+  # Projektspezifische Skripte nach dem App-Deploy einer Umgebung, etwa eine Container App neben der
+  # Function auf ein neues Image stellen, Daten nachziehen oder einen Cache leeren (README: Eigene
+  # Schritte nach dem Deploy). Eine Liste aus Einträgen mit:
+  #   displayName       Name des Schritts im Lauf
+  #   script            bash-Skript; läuft mit set -euo pipefail als AzureCLI@2, angemeldet mit der
+  #                     Service Connection der Umgebung
+  #   timeoutInMinutes  optional, Zeitgrenze des Schritts
+  # Bewusst keine stepList: Welche Service Connection ein Schritt bekommt, legt das Template fest
+  # (die der Umgebung), nicht das Projekt, und andere Tasks, Secure Files oder ein Checkout kommen
+  # so nicht in den Job. Die Skripte laufen je Umgebung in einem eigenen Job extra der Stage
+  # deploy_<env>, nach Deploy und Smoke-Test, auf einem frischen Agent: Geheime Variablen und
+  # Dateien des Jobs deploy (Deployment-Token der Static Web App, Kudu-Token, Signaturschlüssel)
+  # sehen sie nicht. Sie haben die Rechte der Deployment-Identität der Umgebung, wie terraform
+  # apply; die Freigabe am Environment <project>-<env>-app deckt sie mit ab. In PR-Läufen und mit
+  # validationOnly entsteht der Job nicht. Die Skripte bekommen SEED_PROJECT, SEED_ENVIRONMENT,
+  # SEED_OUTPUTS_FILE (Terraform-Outputs als JSON), SEED_PROJECT_YAML und SEED_ARTIFACTS_DIR.
+  - name: extraDeploySteps
+    type: object
+    default: []
+
+  # Artefakte dieses Laufs, die der Job der eigenen Deploy-Schritte lädt, etwa eines, das ein
+  # Schritt aus extraBuildSteps veröffentlicht hat (publish). Sie liegen unter
+  # $SEED_ARTIFACTS_DIR/<name>. tfoutputs_<env> lädt der Job immer.
+  - name: extraDeployArtifacts
+    type: object
     default: []
 
   # Warnungen brechen den Build der API (dotnet build und dotnet publish mit -warnaserror), auch im
@@ -262,6 +291,88 @@ stages:
             env:
               SEED_PROJECT: ${{ parameters.project }}
               SEED_FRONTEND: ${{ lower(parameters.frontend) }}
+          # Eigene Deploy-Schritte (Parameter extraDeploySteps) laufen erst nach dem Deploy und nie im
+          # PR-Lauf. Ihre Form prüft deshalb schon der Build, auch im PR-Lauf: Ein Tippfehler fiele
+          # sonst erst auf, wenn Function und Static Web App der ersten Umgebung schon ausgerollt sind.
+          # Die Skripte selbst führt dieser Schritt nicht aus.
+          - ${{ if or(gt(length(parameters.extraDeploySteps), 0), gt(length(parameters.extraDeployArtifacts), 0)) }}:
+              - bash: |
+                  set -euo pipefail
+                  python3 - <<'PY'
+                  # extra-deploy-steps
+                  import json
+                  import os
+                  import re
+                  import sys
+
+                  STEP_KEYS = {"displayName", "script", "timeoutInMinutes"}
+                  # Namen von Pipeline-Artefakten, ohne Pfadtrenner: Der Job extra lädt jedes in
+                  # einen Ordner mit diesem Namen.
+                  ARTIFACT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
+
+
+                  def clean(text):
+                      # Werte aus dem Projekt nur bereinigt ins Log (Logging-Befehle des Agents).
+                      return re.sub(r"[\x00-\x1f\x7f]", " ", str(text)).replace("##vso[", "##vso_[")
+
+
+                  def check(steps, artifacts):
+                      # Fehlermeldungen zu extraDeploySteps und extraDeployArtifacts; leer: in Ordnung.
+                      errors = []
+                      if not isinstance(steps, list):
+                          return ["extraDeploySteps: eine Liste aus Einträgen mit displayName und script erwartet."]
+                      for number, step in enumerate(steps, 1):
+                          where = f"extraDeploySteps, Eintrag {number}"
+                          if not isinstance(step, dict):
+                              errors.append(f"{where}: ein Eintrag mit displayName und script erwartet.")
+                              continue
+                          unknown = sorted(set(step) - STEP_KEYS)
+                          if unknown:
+                              errors.append(
+                                  f"{where}: unbekannt {', '.join(map(clean, unknown))}; erlaubt sind displayName, "
+                                  "script und timeoutInMinutes. Tasks, eigene Service Connections, env und condition "
+                                  "gibt es hier nicht: Das Template führt script als AzureCLI@2 mit der Service "
+                                  "Connection der Umgebung aus."
+                              )
+                          name = step.get("displayName")
+                          if not isinstance(name, str) or not name.strip() or "\n" in name.strip():
+                              errors.append(f"{where}: displayName fehlt oder ist kein einzeiliger Text.")
+                          script = step.get("script")
+                          if not isinstance(script, str) or not script.strip():
+                              errors.append(f"{where}: script fehlt oder ist leer.")
+                          timeout = step.get("timeoutInMinutes")
+                          if timeout is not None and not re.fullmatch(r"[1-9][0-9]{0,3}", str(timeout)):
+                              errors.append(f"{where}: timeoutInMinutes ist „{clean(timeout)}“, erwartet eine ganze Zahl ab 1.")
+                      if not isinstance(artifacts, list):
+                          errors.append("extraDeployArtifacts: eine Liste von Artefaktnamen erwartet.")
+                          return errors
+                      for artifact in artifacts:
+                          if not isinstance(artifact, str) or not ARTIFACT_NAME.fullmatch(artifact):
+                              errors.append(
+                                  f"extraDeployArtifacts: „{clean(artifact)}“ ist kein Artefaktname (Buchstaben, Ziffern, "
+                                  "Punkt, Unterstrich und Bindestrich, ohne Pfad)."
+                              )
+                      if artifacts and not steps:
+                          errors.append("extraDeployArtifacts ohne extraDeploySteps: Ohne eigene Schritte lädt niemand die Artefakte.")
+                      return errors
+
+
+                  if __name__ == "__main__":
+                      found = check(
+                          json.loads(os.environ["SEED_EXTRA_DEPLOY_STEPS"]),
+                          json.loads(os.environ["SEED_EXTRA_DEPLOY_ARTIFACTS"]),
+                      )
+                      for message in found:
+                          print(f"##vso[task.logissue type=error]{message}")
+                      if found:
+                          sys.exit(1)
+                      print("Eigene Deploy-Schritte: Form in Ordnung. Sie laufen je Umgebung nach Deploy und Smoke-Test.")
+                  PY
+                displayName: Eigene Deploy-Schritte prüfen
+                # Als JSON über die Umgebung, nicht als Text im Skript (wie alle Parameter).
+                env:
+                  SEED_EXTRA_DEPLOY_STEPS: ${{ convertToJson(parameters.extraDeploySteps) }}
+                  SEED_EXTRA_DEPLOY_ARTIFACTS: ${{ convertToJson(parameters.extraDeployArtifacts) }}
           # Warnung, wenn Template-Ref, Modul-Refs oder Seed-Pakete hinter dem neuesten Release liegen
           - template: steps/seed-versions.yml
             parameters:
@@ -951,3 +1062,63 @@ stages:
                                   signing: ${{ parameters.extension.signing }}
                                   serviceConnection: ${{ coalesce(env.serviceConnection, parameters.serviceConnection) }}
                                   resourceGroup: $(tf_resource_group_name)
+
+              # Eigene Skripte des Projekts nach dem App-Deploy (Parameter extraDeploySteps), ohne den
+              # Parameter entsteht der Job nicht. Ein eigener Job statt weiterer Schritte im Job
+              # deploy, aus drei Gründen:
+              #   - Geheimnisse: Der Job deploy hält das Deployment-Token der Static Web App und das
+              #     Kudu-Token als geheime Variablen und mit extension.signing den Signaturschlüssel
+              #     als Datei. Ein Skript des Projekts käme dort mit $(swa_token) daran; hier gibt es
+              #     sie nicht, und der Agent ist frisch.
+              #   - Neustart: Scheitert ein eigenes Skript, startet „Rerun failed jobs“ nur diesen Job
+              #     neu, ohne Function und Static Web App erneut auszurollen und ohne an den schon
+              #     veröffentlichten Artefakten extension_<env> zu scheitern.
+              #   - Reihenfolge: dependsOn deploy, also erst, wenn der Stand dieses Laufs läuft
+              #     (Smoke-Test). Scheitert der Job, scheitert die Stage, und die nächste Umgebung
+              #     beginnt nicht.
+              # Dasselbe Environment wie der Job deploy: Freigaben und Prüfungen daran wertet Azure
+              # DevOps je Stage einmal aus, eine zweite Freigabe entsteht nicht. Die Service
+              # Connection ist die der Umgebung, mit ihrer Branch-Prüfung und Required template.
+              # Kein Checkout: Ausgeführt wird, was in der Pipeline-Datei des Laufs steht und was der
+              # Build als Artefakt abgelegt hat.
+              - ${{ if gt(length(parameters.extraDeploySteps), 0) }}:
+                  - deployment: extra
+                    displayName: Eigene Deploy-Schritte
+                    dependsOn: deploy
+                    pool:
+                      ${{ if eq(parameters.pool, '') }}:
+                        vmImage: ${{ parameters.vmImage }}
+                      ${{ else }}:
+                        name: ${{ parameters.pool }}
+                    environment: ${{ parameters.project }}-${{ env.name }}-app
+                    strategy:
+                      runOnce:
+                        deploy:
+                          steps:
+                            # Outputs (ohne sensible Werte) und project.yaml aus Plan bzw. Apply
+                            - download: current
+                              artifact: tfoutputs_${{ env.name }}
+                            - ${{ each artifact in parameters.extraDeployArtifacts }}:
+                                - download: current
+                                  artifact: ${{ artifact }}
+                            - ${{ each step in parameters.extraDeploySteps }}:
+                                - task: AzureCLI@2
+                                  displayName: ${{ step.displayName }}
+                                  ${{ if step.timeoutInMinutes }}:
+                                    timeoutInMinutes: ${{ step.timeoutInMinutes }}
+                                  # Werte des Templates über die Umgebung. Der Skripttext selbst ist
+                                  # Code des Projekts aus seiner Pipeline-Datei und steht deshalb als
+                                  # Text im Schritt, wie das Skript in steps/terraform.yml.
+                                  env:
+                                    SEED_PROJECT: ${{ parameters.project }}
+                                    SEED_ENVIRONMENT: ${{ env.name }}
+                                    SEED_OUTPUTS_FILE: $(Pipeline.Workspace)/tfoutputs_${{ env.name }}/outputs.json
+                                    SEED_PROJECT_YAML: $(Pipeline.Workspace)/tfoutputs_${{ env.name }}/project.yaml
+                                    SEED_ARTIFACTS_DIR: $(Pipeline.Workspace)
+                                  inputs:
+                                    azureSubscription: ${{ coalesce(env.serviceConnection, parameters.serviceConnection) }}
+                                    scriptType: bash
+                                    scriptLocation: inlineScript
+                                    inlineScript: |
+                                      set -euo pipefail
+                                      ${{ step.script }}
