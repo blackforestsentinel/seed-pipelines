@@ -6,7 +6,13 @@ Umgebung, kein PAT-Modus mehr, und die Terraform-Werte aus der Umgebung (steps/s
 """
 
 import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 import embedded
 
@@ -166,6 +172,88 @@ class TfvarsTests(unittest.TestCase):
     def test_ohne_mailadresse_keine_contributors(self):
         self.env["SEED_REQUESTER_EMAIL"] = "$(Build.RequestedForEmail)"
         self.assertEqual(self.tfvars.merge(self.static, self.env)["project"]["contributors"], [])
+
+    def test_schon_mitglied_keine_contributors(self):
+        # Vorhandenes Projekt: check hat die Mitgliedschaft bestätigt. Das Opt-in darf keine
+        # Mitglieder aufnehmen, und azuredevops_group_membership riefe das Hinzufügen trotzdem auf.
+        self.env["SEED_REQUESTER_IS_MEMBER"] = "true"
+        self.assertEqual(self.tfvars.merge(self.static, self.env)["project"]["contributors"], [])
+
+    def test_neues_projekt_nimmt_person_auf(self):
+        # createProject: check setzt false, das Scaffold ist im neuen Projekt Projektadministrator.
+        # Ohne die Variable (nicht gesetzt) bleibt es beim Aufnehmen wie bisher.
+        for value in ("false", "$(seedRequesterIsMember)", ""):
+            with self.subTest(value=value):
+                self.env["SEED_REQUESTER_IS_MEMBER"] = value
+                self.assertEqual(self.tfvars.merge(self.static, self.env)["project"]["contributors"], ["erika@example.org"])
+
+    def test_variable_aus_check(self):
+        config = (embedded.ROOT / CONFIG).read_text(encoding="utf-8")
+        self.assertIn("SEED_REQUESTER_IS_MEMBER: $(seedRequesterIsMember)", config)
+
+
+def bash():
+    """bash von Git unter Windows (nicht das von WSL), sonst das erste auf PATH."""
+    git = shutil.which("git")
+    if os.name == "nt" and git:
+        for candidate in (Path(git).parents[1] / "bin" / "bash.exe", Path(git).parents[1] / "usr" / "bin" / "bash.exe"):
+            if candidate.exists():
+                return str(candidate)
+    return shutil.which("bash")
+
+
+MEMBERSHIP = "module.project.azuredevops_group_membership.contributors[0]"
+FAKE_TERRAFORM = """#!/usr/bin/env bash
+case "$1 $2" in
+  "state list")
+    if [ -f "$FAKE_DIR/state" ]; then cat "$FAKE_DIR/state"; else echo "No state file was found!" >&2; exit 1; fi ;;
+  "state rm") echo "$3" >> "$FAKE_DIR/removed" ;;
+  *) echo "unerwartet: $*" >&2; exit 1 ;;
+esac
+"""
+
+
+@unittest.skipUnless(bash(), "bash fehlt")
+class MembershipStateTests(unittest.TestCase):
+    """Vor apply: Eine Mitgliedschaft aus früheren Läufen verlässt nur den State. Löschte apply
+    die Ressource (mode add), nähme der Provider die Person aus Contributors."""
+
+    def snippet(self):
+        start = position("# Mitgliedschaft der startenden Person (README, Scaffold)")
+        end = position("terraform apply -auto-approve", start)
+        lines = SCAFFOLD[start:end].splitlines()
+        indent = len(lines[0]) - len(lines[0].lstrip())
+        return "\n".join(line[indent:] for line in lines) + "\n"
+
+    def run_snippet(self, contributors, state):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            for name, text in (("terraform", FAKE_TERRAFORM),
+                               ("python3", f'#!/usr/bin/env bash\nexec "{Path(sys.executable).as_posix()}" "$@"\n')):
+                (root / "bin" / name).write_text(text, encoding="utf-8", newline="\n")
+                (root / "bin" / name).chmod(0o755)
+            (root / "terraform.tfvars.json").write_text(json.dumps({"project": {"contributors": contributors}}), encoding="utf-8")
+            if state is not None:
+                (root / "state").write_text("".join(f"{line}\n" for line in state), encoding="utf-8", newline="\n")
+            env = dict(os.environ, FAKE_DIR=root.as_posix(), PATH=str(root / "bin") + os.pathsep + os.environ.get("PATH", ""))
+            result = subprocess.run([bash(), "-c", "set -euo pipefail\n" + self.snippet()], cwd=root, env=env,
+                                    capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            removed = root / "removed"
+            return removed.read_text(encoding="utf-8").splitlines() if removed.exists() else []
+
+    def test_mitgliedschaft_nur_aus_dem_state(self):
+        state = ["module.project.azuredevops_project_pipeline_settings.this", MEMBERSHIP,
+                 "module.project.azuredevops_group_membership.project_administrators[0]"]
+        self.assertEqual(self.run_snippet([], state), [MEMBERSHIP])
+
+    def test_nichts_im_state(self):
+        self.assertEqual(self.run_snippet([], ["module.project.azuredevops_build_definition.this"]), [])
+        self.assertEqual(self.run_snippet([], None), [])
+
+    def test_neues_projekt_behaelt_die_mitgliedschaft(self):
+        self.assertEqual(self.run_snippet(["erika@example.org"], [MEMBERSHIP]), [])
 
 
 if __name__ == "__main__":

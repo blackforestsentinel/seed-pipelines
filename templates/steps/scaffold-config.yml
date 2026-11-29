@@ -9,6 +9,10 @@
 # Freigaben, Pipeline, Branch-Policies und Git-Rechte; azure-pipelines.yml nennt die Service
 # Connection je Umgebung. Die Pipeline berechtigt es nicht für die Service Connections: Das macht
 # scaffold.py run erst nach verify.
+#
+# contributors nennt die startende Person nur, wenn check ihre Mitgliedschaft in memberGroup nicht
+# bestätigt hat (seedRequesterIsMember), also nur bei einem Projekt, das dieser Lauf anlegt. In
+# vorhandenen Projekten ist sie schon Mitglied, und das Opt-in darf keine Mitglieder aufnehmen.
 parameters:
   - name: name
     type: string
@@ -204,9 +208,13 @@ steps:
           except ValueError as error:
               raise ValueError(f"seedEnvironmentIdentities ist kein JSON: {error}") from None
           project["environment_service_connections"] = connections(project, value(env, "SEED_TENANT_ID"), identities)
-          # Die startende Person wird Contributor im Projekt, nicht Administrator.
+          # Die startende Person wird Contributor im Projekt, nicht Administrator; aber nur, wenn
+          # check ihre Mitgliedschaft nicht bestätigt hat. azuredevops_group_membership ruft das
+          # Hinzufügen auch für Mitglieder auf und braucht dafür "Manage group membership", das
+          # das Opt-in in vorhandenen Projekten nicht gibt.
           email = value(env, "SEED_REQUESTER_EMAIL")
-          project["contributors"] = [email] if "@" in email else []
+          member = value(env, "SEED_REQUESTER_IS_MEMBER").lower() == "true"
+          project["contributors"] = [email] if "@" in email and not member else []
           return {"project": project}
 
 
@@ -229,3 +237,4 @@ steps:
       SEED_TENANT_ID: $(seedTenantId)
       SEED_ENVIRONMENT_IDENTITIES: $(seedEnvironmentIdentities)
       SEED_REQUESTER_EMAIL: $(Build.RequestedForEmail)
+      SEED_REQUESTER_IS_MEMBER: $(seedRequesterIsMember)

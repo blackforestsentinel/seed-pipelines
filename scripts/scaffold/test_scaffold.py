@@ -107,6 +107,28 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertIn("Mitgliedschaft in [Projekt-0042]\\Contributors: ja", out)
 
+    def test_mitgliedschaft_als_variable(self):
+        # Mitglied (direkt oder über eine Gruppe, ExpandedUp): Terraform nimmt die Person nicht
+        # auf (steps/scaffold-config.yml); im Opt-in darf das Scaffold das nicht.
+        cases = {"new": base_routes(),
+                 "migrate": base_routes(items=tree("/project.yaml"), commits=[{"comment": "Initial commit"}])}
+        for mode, routes in cases.items():
+            with self.subTest(mode=mode):
+                result, out = pipeline_output(scaffold.run_check, FakeAzureDevOps(routes), options(mode=mode), CENTRAL)
+                self.assertEqual(result, 0)
+                self.assertEqual(variables(out, "seedRequesterIsMember"), "true")
+
+    def test_neues_projekt_mitgliedschaft_als_variable(self):
+        # Legt der Lauf das Projekt an, nimmt er die Person auf; gibt es es schon, ist sie Mitglied.
+        routes = base_routes()
+        routes[("GET", f"{ORG}/_apis/projects/Projekt-0099")] = None
+        for project, expected in (("Projekt-0099", "false"), ("Projekt-0042", "true")):
+            with self.subTest(project=project):
+                result, out = pipeline_output(scaffold.run_check, FakeAzureDevOps(routes),
+                                              options(mode="createProject", ado_project=project, repository=""), CENTRAL)
+                self.assertEqual(result, 0)
+                self.assertEqual(variables(out, "seedRequesterIsMember"), expected)
+
     def test_eingaben_werden_vor_jedem_aufruf_geprueft(self):
         fake = FakeAzureDevOps({})
         with self.assertRaises(scaffold.ScaffoldError) as error:
