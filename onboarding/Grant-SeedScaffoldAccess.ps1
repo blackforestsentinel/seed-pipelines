@@ -29,9 +29,10 @@
       5. Service Connections: Rolle Creator (nötig, um die Service Connections sc-<name>-<env>
          des Projekts anzulegen und die GitHub-Service-Connection ins Projekt zu teilen; wer anlegt
          oder teilt, wird dort Administrator und darf die neue Pipeline berechtigen)
-    Mitglieder aufnehmen (contributors, projectAdministrators des Scaffolds) kann die Gruppe nicht;
-    in vorhandenen Projekten ist die startende Person schon Contributor (das prüft das Scaffold),
-    Projektadministratoren nimmt dort ein Projektadmin auf.
+    Mitglieder aufnehmen (projectAdministrators des Scaffolds) kann die Gruppe nicht; in
+    vorhandenen Projekten ist die startende Person schon Mitglied von memberGroup (das prüft das
+    Scaffold, und es nimmt sie dann nicht in Contributors auf), Projektadministratoren nimmt dort
+    ein Projektadmin auf.
       6. Mit -AllowContributorsToCreateRepositories: Contributors dürfen Repos anlegen. Für neue
          Seed-Projekte legt die Person das Repo selbst an; das Scaffold darf es nicht.
       7. Mit -AgentPool: die Gruppe wird Administrator der Agent-Queue, damit das Scaffold neue

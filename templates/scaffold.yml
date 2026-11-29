@@ -435,6 +435,18 @@ stages:
                         if [ "$SEED_AZDO_AUTH" = jobToken ]; then
                           export AZDO_PERSONAL_ACCESS_TOKEN="$SEED_AZDO_TOKEN"
                         fi
+                        # Mitgliedschaft der startenden Person (README, Scaffold): Nennen die Werte sie
+                        # nicht, steht sie aus einem früheren Lauf aber im State, nur dort entfernen.
+                        # apply löschte sonst die Ressource, und mode add nimmt beim Löschen die
+                        # genannten Mitglieder aus der Gruppe (und braucht Manage group membership).
+                        if python3 -c 'import json, sys; sys.exit(1 if json.load(open("terraform.tfvars.json", encoding="utf-8"))["project"]["contributors"] else 0)'; then
+                          { terraform state list 2>/dev/null || true; } |
+                            { grep -E '^module\.project\.azuredevops_group_membership\.contributors(\[[0-9]+\])?$' || true; } |
+                            while IFS= read -r address; do
+                              echo "$address: nur aus dem State entfernt, die Person bleibt Mitglied."
+                              terraform state rm "$address" < /dev/null
+                            done
+                        fi
                         terraform apply -auto-approve
                         echo "##vso[task.setvariable variable=pipelineId]$(terraform output -raw pipeline_id)"
                         # Issuer und Subject je Umgebung als JSON in einer Zeile; % als \u0025, weil der

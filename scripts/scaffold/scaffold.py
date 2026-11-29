@@ -5,8 +5,9 @@
                   das Zielprojekt (Muster; erreichbar heißt freigeschaltet), die Mitgliedschaft der
                   startenden Person, das Repo je Modus und die Namen der Service Connections im
                   zentralen Projekt und im Zielprojekt. Setzt in Azure Pipelines die Variablen
-                  seedProjectId, seedProjectName, seedRepository, seedRepositoryId und
-                  seedDefaultBranch.
+                  seedProjectId, seedProjectName, seedRepository, seedRepositoryId,
+                  seedDefaultBranch und seedRequesterIsMember (true: Mitgliedschaft in memberGroup
+                  geprüft; Terraform nimmt die Person dann nicht auf).
   create-project  legt ein Azure-DevOps-Projekt an (Modus createProject) und nimmt die startende
                   Person als Contributor auf; gibt es das Projekt schon, prüft es nur.
   reserve         prüft, dass der Projektname frei ist (auch in den Ziel-Subscriptions), und trägt
@@ -458,6 +459,10 @@ def run_check(ado: AzureDevOps, options: CheckOptions, central_id: str) -> int:
     set_variable("seedRepositoryId", (repo or {}).get("id", ""))
     set_variable("seedRepository", options.repository)
     set_variable("seedDefaultBranch", branch.removeprefix("refs/heads/"))
+    # Mitglied ist die Person schon, direkt oder über eine Gruppe: Terraform nimmt sie nicht auf
+    # (steps/scaffold-config.yml). Im Opt-in (Grant-SeedScaffoldAccess.ps1) darf das Scaffold
+    # keine Mitglieder aufnehmen, und der Aufruf scheiterte auch für schon Aufgenommene.
+    set_variable("seedRequesterIsMember", "true")
     return 0
 
 
@@ -471,6 +476,9 @@ def check_new_project(ado: AzureDevOps, options: CheckOptions, central_id: str) 
     if not project:
         log(f"Projekt {options.ado_project} gibt es noch nicht; das Scaffold legt es an.")
         set_variable("seedProjectExists", "false")
+        # Das Scaffold legt das Projekt an und ist dort Projektadministrator; es nimmt die Person
+        # auf (create-project, bei servicePrincipal im selben Lauf auch Terraform).
+        set_variable("seedRequesterIsMember", "false")
         return 0
     group = f"[{project['name']}]\\{options.member_group}"
     if not is_member(ado, options.requester_id, group):
@@ -478,6 +486,7 @@ def check_new_project(ado: AzureDevOps, options: CheckOptions, central_id: str) 
              f"von {clean(group)}. Einen anderen Namen wählen oder ein Mitglied des Projekts bitten.")
     log(f"Projekt {project['name']} gibt es schon; Mitgliedschaft in {group}: ja")
     set_variable("seedProjectExists", "true")
+    set_variable("seedRequesterIsMember", "true")
     set_variable("seedProjectId", project["id"])
     set_variable("seedProjectName", project["name"])
     return 0
