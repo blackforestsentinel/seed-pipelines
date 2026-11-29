@@ -21,7 +21,7 @@ resources:
     - repository: seed
       type: github
       name: blackforestsentinel/seed-pipelines
-      ref: refs/tags/v0.23.0
+      ref: refs/tags/v0.23.1
       endpoint: github-blackforestsentinel
 
 extends:
@@ -700,7 +700,7 @@ Hat die Static Web App eigene Domains (`hosting.customDomains`, Modul `core` aus
 [`onboarding/Initialize-SeedTenant.ps1`](onboarding/Initialize-SeedTenant.ps1) richtet einmal je Subscription und Azure-DevOps-Projekt alles ein, was Seed-Projekte brauchen. Es läuft mit dem `az`-Login einer Person, die Owner der Subscription, Global Administrator (oder Privileged Role Administrator) und Projektadministrator in Azure DevOps ist. Jeder Schritt prüft zuerst und legt nur an, was fehlt; mit `-DryRun` zeigt das Skript nur an, was fehlt.
 
 ```powershell
-git clone --branch v0.23.0 https://github.com/blackforestsentinel/seed-pipelines.git
+git clone --branch v0.23.1 https://github.com/blackforestsentinel/seed-pipelines.git
 cd seed-pipelines
 ./onboarding/Initialize-SeedTenant.ps1 -SubscriptionId <id> `
   -AzureDevOpsOrganization https://dev.azure.com/<org> -AzureDevOpsProject <projekt> `
@@ -730,10 +730,10 @@ Das Verbot trifft auch jede weitere Identität, der „Create tag“ in den Zugr
 **Versionswechsel mit Required template:** Die Prüfung kennt nur die Tags, die sie nennt. Vor dem Merge eines Pull Requests, der `ref` eines Projekts auf einen neuen Tag hebt, den Tag deshalb ergänzen, sonst scheitert der erste Lauf auf `main` an der Prüfung (PR-Läufe nicht, sie nutzen die Service Connection nicht):
 
 ```powershell
-# ergänzt v0.23.0, vorhandene Tags bleiben
-./onboarding/Initialize-SeedTenant.ps1 <Parameter wie beim Onboarding> -SeedPipelinesVersion v0.23.0 -DryRun
+# ergänzt v0.23.1, vorhandene Tags bleiben
+./onboarding/Initialize-SeedTenant.ps1 <Parameter wie beim Onboarding> -SeedPipelinesVersion v0.23.1 -DryRun
 # bzw. für ein migriertes Projekt
-./onboarding/Initialize-SeedProject.ps1 <Parameter wie beim Einrichten> -RequiredTemplateRefs v0.22.0,v0.23.0 -DryRun
+./onboarding/Initialize-SeedProject.ps1 <Parameter wie beim Einrichten> -RequiredTemplateRefs v0.23.0,v0.23.1 -DryRun
 ```
 
 Ohne `-DryRun` wiederholen, dann mergen. Sind alle Projekte umgestellt, entfernt ein Lauf mit `-RequiredTemplateRefs <neuer Tag>` die alten. Von Hand geht es auch: Service Connection, „Approvals and checks“, „Required template“, Eintrag mit dem neuen Ref ergänzen.
@@ -859,7 +859,7 @@ Die Ressourcen eines Projekts in einer neuen Subscription brauchen dort registri
 - **PAT-Modus entfällt.** `azureDevOpsAuth: pat` bricht mit einem Hinweis ab; der Standard ist jetzt `jobToken`. Ein PAT im Scaffold war für jede Person lesbar, die die Pipeline ändern kann. `Initialize-SeedTenant.ps1` ohne `-CentralScaffold` legt kein `seed-scaffold` mehr an. Wer bisher `seed-scaffold` mit PAT im eigenen Projekt nutzt, richtet das zentrale Scaffold ein (das eigene Projekt kann Zielprojekt sein) und löscht die geheime Variable `SeedScaffoldPat`.
 - **Zentrales Scaffold:** `Initialize-SeedTenant.ps1 -CentralScaffold -SeedPipelinesVersion v0.20.0` erneut ausführen. `azure-pipelines.yml` im Repo `seed-scaffold` legt das Skript nur einmal an; in bestehenden Repos die Datei nach [`scaffold/central-pipelines.yml`](scaffold/central-pipelines.yml) neu fassen (`scaffoldServiceConnection` statt `stateServiceConnection`, ohne `serviceConnection`, neu `mode: createProject`). Die alten Namen nimmt `scaffold.yml` übergangsweise noch an.
 - **Zentrales Scaffold ab v0.21.0:** `requesterCanApprove` und `minReviewers` sind Startparameter mit Standardwerten aus dem Onboarding (`-RequesterCanApprove`, `-MinReviewers`; ab Werk `true` und `0`, bis v0.20.0 fest `false` und `1`). `azure-pipelines.yml` in `seed-scaffold` nach der Vorlage neu fassen; ein Aufruf mit `requesterCanApprove: true` bricht nicht mehr ab.
-- **Zentrales Scaffold ab v0.22.0:** je Umgebung eine Identität `id-<name>-<env>` und eine Service Connection `sc-<name>-<env>` statt `id-<name>` und `sc-<name>`, dazu optional `environmentTargets`; Terraform-Modul `ado-project` ab v0.21.0. `Initialize-SeedTenant.ps1 -CentralScaffold -SeedPipelinesVersion v0.23.0` erneut ausführen (mit `-EnvironmentTargets`, wenn gewünscht) und `azure-pipelines.yml` in `seed-scaffold` nach der Vorlage ergänzen (`environmentTargets`, `ref` und `pipelinesVersion`). Projekte, die mit dem Scaffold v0.20.x oder v0.21.x angelegt wurden: Ein erneuter Lauf legt je Umgebung neue Identitäten und Service Connections an und schreibt `azure-pipelines.yml` mit `serviceConnection` je Umgebung; `sc-<name>` entfernt bei `new` Terraform (sie steht in seinem State), bei `migrate` von Hand. `id-<name>` samt Rollen und Federated Credential von Hand entfernen. Eine Migration der Identitäten gibt es nicht.
+- **Zentrales Scaffold ab v0.22.0:** je Umgebung eine Identität `id-<name>-<env>` und eine Service Connection `sc-<name>-<env>` statt `id-<name>` und `sc-<name>`, dazu optional `environmentTargets`; Terraform-Modul `ado-project` ab v0.21.0. `Initialize-SeedTenant.ps1 -CentralScaffold -SeedPipelinesVersion v0.23.1` erneut ausführen (mit `-EnvironmentTargets`, wenn gewünscht) und `azure-pipelines.yml` in `seed-scaffold` nach der Vorlage ergänzen (`environmentTargets`, `ref` und `pipelinesVersion`). Projekte, die mit dem Scaffold v0.20.x oder v0.21.x angelegt wurden: Ein erneuter Lauf legt je Umgebung neue Identitäten und Service Connections an und schreibt `azure-pipelines.yml` mit `serviceConnection` je Umgebung; `sc-<name>` entfernt bei `new` Terraform (sie steht in seinem State), bei `migrate` von Hand. `id-<name>` samt Rollen und Federated Credential von Hand entfernen. Eine Migration der Identitäten gibt es nicht.
 - **Bestehende Projekte** (`Initialize-SeedProject.ps1`, geteilte Service Connection) behalten ihre Service Connection und Identität; das Scaffold fasst sie nicht an.
 
 ### Grenzen
@@ -939,7 +939,7 @@ resources:
     - repository: seed                    # Name fest: das Template checkt das Repo aus
       type: github
       name: blackforestsentinel/seed-pipelines
-      ref: refs/tags/v0.23.0
+      ref: refs/tags/v0.23.1
       endpoint: github-blackforestsentinel
 
 extends:
