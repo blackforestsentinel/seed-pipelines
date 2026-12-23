@@ -154,7 +154,7 @@
     und Freigaben seines Projekts aufheben.
 
 .PARAMETER TemplateRef
-    Nur mit -CentralScaffold: Tag von seed-template, das neue Projekte bekommen, Standard v0.21.0.
+    Nur mit -CentralScaffold: Tag von seed-template, das neue Projekte bekommen, Standard v0.22.0.
 
 .PARAMETER AllowedProjects
     Nur mit -CentralScaffold: regulärer Ausdruck, den der ganze Name eines Zielprojekts
@@ -209,7 +209,7 @@ param(
     [string] $StateStorageAccount = '',
     [string] $StateContainer = 'tfstate',
     [string[]] $Approvers = @(),
-    [string] $SeedPipelinesVersion = 'v0.23.2',
+    [string] $SeedPipelinesVersion = 'v0.23.3',
     [string[]] $PowerPlatformEnvironmentUrl = @(),
     [string[]] $AllowedBranches = @('main'),
     [string[]] $TemplateRefs = @('refs/tags/v*'),
@@ -230,7 +230,7 @@ param(
     [ValidateSet('jobToken', 'servicePrincipal')] [string] $AzureDevOpsAuth = 'jobToken',
     [string] $IdentityResourceGroup = 'rg-seed-identities',
     [string[]] $ProjectAdministrators = @(),
-    [ValidatePattern('^v\d+\.\d+\.\d+$')] [string] $TemplateRef = 'v0.21.0',
+    [ValidatePattern('^v\d+\.\d+\.\d+$')] [string] $TemplateRef = 'v0.22.0',
     [System.Collections.IDictionary] $EnvironmentTargets = @{},
     [switch] $DryRun
 )
