@@ -75,7 +75,7 @@ GO_SPACE = " \t\n\v\f\r\x85\xa0"
 
 
 def trivy_rules(line):
-    """Gegenprobe: Ausnahmen einer Zeile so, wie Trivy 0.76.1 sie liest.
+    """Gegenprobe: Ausnahmen einer Zeile so, wie Trivy 0.77.0 sie liest.
 
     Abschrift von pkg/iac/ignore/parse.go (parseLine, hasIgnoreRulePrefix, parseRuleSections, mit dem
     Abschnitt ws aus terraform/parser/parser.go): Zeile an Leerzeichen teilen, jedes Stück trimmen und

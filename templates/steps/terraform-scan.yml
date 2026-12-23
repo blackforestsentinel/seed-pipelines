@@ -24,11 +24,11 @@ parameters:
     type: string
   - name: version
     type: string
-    default: '0.76.1'
+    default: '0.77.0'
   # SHA-256 von trivy_<version>_Linux-64bit.tar.gz laut trivy_<version>_checksums.txt
   - name: sha256
     type: string
-    default: c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0
+    default: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
 
   # Seed-Regelsatz, aus für alle Projekte: Prüfungen, die der Seed-Architektur widersprechen oder
   # Kosten- bzw. Compliance-Entscheidungen sind statt Grundsicherung. Die Gründe stehen im Log.
@@ -147,7 +147,7 @@ steps:
       def ignore_tokens(line):
           """Wörter einer Zeile, die Trivy als Ausnahme lesen kann.
 
-          Nachbau von Trivy 0.76.1 (pkg/iac/ignore/parse.go, parseLine): Trivy liest jede Zeile der
+          Nachbau von Trivy 0.77.0 (pkg/iac/ignore/parse.go, parseLine): Trivy liest jede Zeile der
           Datei, nicht nur Kommentare, teilt sie in Wörter, entfernt führende #, / und * und nimmt jedes
           Wort, das mit trivy: oder tfsec: beginnt. Trivy teilt nur an Leerzeichen, hier an jedem
           Leerraum; so findet die Prüfung mindestens alles, was Trivy findet."""
