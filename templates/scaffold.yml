@@ -169,13 +169,13 @@ parameters:
   # Tag von seed-template, passend zum Release; nie ein Branch.
   - name: templateRef
     type: string
-    default: v0.21.0
+    default: v0.22.0
   - name: terraformModuleVersion
     type: string
-    default: v0.21.0
+    default: v0.22.0
   - name: pipelinesVersion
     type: string
-    default: v0.23.2
+    default: v0.23.3
   - name: terraformVersion
     type: string
     default: '1.15.3'
