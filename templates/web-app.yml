@@ -198,7 +198,7 @@ parameters:
 
   - name: terraformVersion
     type: string
-    default: '1.15.3'
+    default: '1.17.3'
 
   - name: apiProject
     type: string
