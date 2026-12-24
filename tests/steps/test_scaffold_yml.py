@@ -328,6 +328,21 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(re.findall(r"displayName: (.+)", rest), ["Rechte im Zielprojekt abgeben", "Abgabe festhalten"])
         self.assertIn("in(variables['seedHandOver'], 'done', 'partial')", rest)
 
+    def test_ergebnis_auch_nach_einem_abbruch(self):
+        rest = SCAFFOLD[position("# --- Ergebnis für Programme"):]
+        self.assertEqual(re.findall(r"condition: (.+)", rest), ["always()", "and(always(), ne(variables['seedResultArtifact'], ''))"])
+        # Der Abbruch wartet höchstens fünf Minuten auf Schritte mit always().
+        self.assertEqual(re.findall(r"timeoutInMinutes: (\d+)", rest), ["2", "5"])
+        # Sonst läuft nach einem Abbruch nichts mehr, schon gar nichts, das etwas ändert.
+        self.assertNotIn("always()", SCAFFOLD[:position("# --- Ergebnis für Programme")])
+        self.assertIn("SEED_CREATED_BY_SCAFFOLD: $(seedCreatedByScaffold)", rest)
+
+    def test_belegte_werte_kann_beim_start_niemand_vorgeben(self):
+        first = SCAFFOLD[position("        steps:\n"):position("displayName: Name prüfen")]
+        self.assertEqual(first.count("- bash: |"), 1)
+        for name in ("seedCreatedByScaffold", "seedHandOver"):
+            self.assertLess(first.index(f'echo "##vso[task.setvariable variable={name}]"'), first.index("exit 1"))
+
     def test_abgabe_kennt_die_werte_des_laufs(self):
         end = position("displayName: Rechte im Zielprojekt abgeben")
         step = SCAFFOLD[SCAFFOLD.rfind("- bash: |", 0, end):position("displayName: Abgabe festhalten")]

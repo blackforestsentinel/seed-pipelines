@@ -259,6 +259,9 @@ stages:
           # nie als Text im Skript; die Meldung nennt ihn nicht, damit er keine Logging-Befehle
           # (##vso[...]) ausgeben kann.
           - bash: |
+              # Zuerst leeren: Was erst ein späterer Schritt belegt, darf beim Start niemand vorgeben.
+              echo "##vso[task.setvariable variable=seedCreatedByScaffold]"
+              echo "##vso[task.setvariable variable=seedHandOver]"
               if [[ ! "$SEED_NAME" =~ ^[a-z][a-z0-9-]{1,18}[a-z0-9]$ ]]; then
                 echo "##vso[task.logissue type=error]name: 3-20 Zeichen, Kleinbuchstaben, Ziffern und Bindestriche, beginnt mit einem Buchstaben."
                 exit 1
@@ -827,7 +830,8 @@ stages:
                   SEED_PROJECT_POOL: ${{ parameters.projectPool }}
                   SEED_DRY_RUN: ${{ lower(parameters.dryRun) }}
 
-          # --- Ergebnis für Programme, auch nach einem Fehler ---------------------------------------
+          # --- Ergebnis für Programme, auch nach einem Fehler oder Abbruch --------------------------
+          # always(): Die beiden Schritte ändern nichts am Projekt, sie schreiben nur auf, was war.
           # Der Name eines Artefakts lässt sich je Lauf nur einmal vergeben; ein erneuter Versuch heißt
           # deshalb scaffold-result-<Stage-Versuch>-<Job-Versuch>. Es gilt das jüngste generatedAt.
           - ${{ if parameters.resultArtifact }}:
@@ -841,7 +845,8 @@ stages:
                   fi
                   echo "##vso[task.setvariable variable=seedResultArtifact]$name"
                 displayName: Ergebnis zusammenfassen
-                condition: succeededOrFailed()
+                timeoutInMinutes: 2
+                condition: always()
                 continueOnError: true
                 env:
                   SEED_ATTEMPT: $(System.StageAttempt)-$(System.JobAttempt)
@@ -857,6 +862,7 @@ stages:
                   SEED_ADO_PROJECT: ${{ coalesce(parameters.adoProject, variables['System.TeamProject']) }}
                   SEED_PROJECT_ID: $(seedProjectId)
                   SEED_PROJECT_NAME: $(seedProjectName)
+                  SEED_CREATED_BY_SCAFFOLD: $(seedCreatedByScaffold)
                   SEED_REPOSITORY: $(seedRepository)
                   SEED_PIPELINE_ID: $(pipelineId)
                   SEED_FIRST_RUN_ID: $(seedFirstRunId)
@@ -871,6 +877,6 @@ stages:
               - publish: $(Agent.TempDirectory)/scaffold-result
                 artifact: $(seedResultArtifact)
                 displayName: Artefakt scaffold-result
-                condition: and(succeededOrFailed(), ne(variables['seedResultArtifact'], ''))
+                condition: and(always(), ne(variables['seedResultArtifact'], ''))
                 continueOnError: true
                 timeoutInMinutes: 5

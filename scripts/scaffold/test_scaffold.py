@@ -2254,6 +2254,15 @@ class CreationWorld(FakeAzureDevOps):
                 step("release", scaffold.run_release, storage, name, build, token())
             return values, str(error)
 
+    def project_created(self, values, dry_run=False):
+        """projectCreated im Ergebnis dieses Laufs."""
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "scaffold-result.json")
+            quiet(scaffold.run_result, path, {"SEED_MODE": "createProject", "SEED_DRY_RUN": str(dry_run).lower(), "SEED_NAME": "kundenportal",
+                                              "SEED_PROJECT_ID": values.get("seedProjectId", "$(seedProjectId)"),
+                                              "SEED_CREATED_BY_SCAFFOLD": values.get("seedCreatedByScaffold", "")})
+            return json.loads(Path(path).read_text(encoding="utf-8"))["projectCreated"]
+
     @property
     def entry(self):
         return json.loads(self.az.blobs[REGISTRY]) if REGISTRY in self.az.blobs else None
@@ -2267,6 +2276,7 @@ class RepeatedCreationTest(unittest.TestCase):
         self.assertEqual((values["seedProjectCreated"], values["seedCreation"]), ("true", "done"))
         entry = world.entry
         self.assertEqual((entry["projectId"], entry["createdByScaffold"]), (world.projects["projekt-0099"]["id"], True))
+        self.assertEqual((values["seedProjectId"], world.project_created(values)), (entry["projectId"], True))
         self.assertFalse({"creation", "resumedBuildId"} & set(entry))
         self.assertIn("aad.person", world.members[CONTRIBS])
         self.assertEqual(world.posts, 1)
@@ -2330,7 +2340,10 @@ class RepeatedCreationTest(unittest.TestCase):
         for step in ("state", "check", "prepare", "create", "reserve"):
             world = CreationWorld()
             world.stop_after = step
-            self.assertEqual(world.run()[1], "abgebrochen")
+            values, error = world.run()
+            self.assertEqual(error, "abgebrochen")
+            # Erst mit dem Eintrag in der Registry gilt das Projekt als angelegt.
+            self.assertIs(world.project_created(values), True if step == "reserve" else None)
             world.stop_after = None
             with self.subTest(step=step):
                 values, error = world.run()
@@ -2338,6 +2351,7 @@ class RepeatedCreationTest(unittest.TestCase):
                     # Schon fertig: Der Eintrag bleibt, wie er ist.
                     self.assertIsNone(error)
                     self.assertTrue(world.entry["createdByScaffold"])
+                    self.assertIs(world.project_created(values), True)
                 else:
                     self.completed(world, values, error)
 
@@ -2372,6 +2386,7 @@ class RepeatedCreationTest(unittest.TestCase):
         before = self.snapshot(world)
         values, error = world.run(dry_run=True)
         self.assertEqual((error, values["seedCreation"]), (None, "open"))
+        self.assertIsNone(world.project_created(values, dry_run=True))
         self.untouched(world, before)
 
     def test_ablehnung_gibt_den_namen_frei(self):
@@ -2380,6 +2395,7 @@ class RepeatedCreationTest(unittest.TestCase):
         values, error = world.run()
         self.assertIn("abgelehnt", error)
         self.assertEqual((values["seedCreation"], world.az.blobs), ("released", {}))
+        self.assertIsNone(world.project_created(values))
 
     def test_ablehnung_nach_unklarem_fehler_behaelt_den_namen(self):
         world = CreationWorld()
@@ -2431,6 +2447,7 @@ class RepeatedCreationTest(unittest.TestCase):
         self.assertRegex(error, expected)
         self.assertIn("Administration", error)
         self.assertEqual(values["seedCreation"], "blocked")
+        self.assertIsNone(world.project_created(values))
         self.assertNotEqual(values.get("seedProjectCreated"), "true")
         self.assertFalse([c for c in world.calls[calls:] if c[0] != "GET"])
         self.untouched(world, before)
@@ -2494,6 +2511,25 @@ class RepeatedCreationTest(unittest.TestCase):
         world.now += datetime.timedelta(days=6, hours=23)
         self.completed(world, *world.run())
 
+    def test_fremder_eintrag(self):
+        # Projekt vorhanden, Person Mitglied, der Name gehört aber einem anderen Projekt.
+        world = CreationWorld()
+        world.add_project()
+        world.members[CONTRIBS].add("aad.person")
+        world.az.blobs[REGISTRY] = json.dumps({"projectId": TARGET, "adoProject": "Projekt-0042", "createdByScaffold": True})
+        self.assertIsNone(world.project_created(world.run()[0]))
+        # Auch reserve selbst lehnt ab und lässt keinen Wert stehen.
+        values = {}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            os.environ["TF_BUILD"] = "True"
+            try:
+                with self.assertRaisesRegex(scaffold.ScaffoldError, "gehört schon"):
+                    scaffold.run_reserve(reserve_options(mode="createProject", project_id="anders"), world.az)
+            finally:
+                os.environ.pop("TF_BUILD")
+        values["seedCreatedByScaffold"] = variables(out.getvalue(), "seedCreatedByScaffold")
+        self.assertEqual(values["seedCreatedByScaffold"], "")
+
     def test_anderes_projekt(self):
         self.blocked(self.interrupted(), "für das Azure-DevOps-Projekt Projekt-0099", project="Projekt-0100")
 
@@ -2540,7 +2576,8 @@ class RepeatedCreationTest(unittest.TestCase):
 
     def test_bisherige_eintraege_gelten_weiter(self):
         # Vorhandenes Projekt, Person ist Mitglied: wie bisher, mit und ohne Eintrag.
-        for old in (None, {}, {"createdByScaffold": True}):
+        for old, created in ((None, False), ({}, False), ({"createdByScaffold": True}, True), ({"createdByScaffold": False}, False),
+                             ({"createdByScaffold": "true"}, None), ({"createdByScaffold": True, "handedOver": "2027-01-15T10:00:00Z"}, True)):
             world = CreationWorld()
             world.add_project()
             world.members[CONTRIBS].add("aad.person")
@@ -2549,7 +2586,8 @@ class RepeatedCreationTest(unittest.TestCase):
             before = world.entry
             values, error = world.run()
             with self.subTest(old=old):
-                self.assertEqual((error, values["seedProjectCreated"], values["seedCreation"]), (None, "true" if old else "false", "done"))
+                self.assertEqual((error, values["seedProjectCreated"], values["seedCreation"]), (None, "true" if old == {"createdByScaffold": True} else "false", "done"))
+                self.assertIs(world.project_created(values), created)
                 self.assertNotIn("creation", world.entry)
                 self.assertEqual(world.entry if before else world.entry.get("createdByScaffold"), before)
 
@@ -2574,6 +2612,37 @@ class RepeatedCreationTest(unittest.TestCase):
         self.assertEqual((entry["adoProject"], entry["buildId"], entry["creation"]["requesterId"]), ("Projekt-0099", "7", REQUESTER))
         quiet(scaffold.main, ["release", *common, "--token", entry["creation"]["token"]], None, az)
         self.assertEqual(az.blobs, {})
+
+
+class NewProjectNameTest(unittest.TestCase):
+    """Positivliste nur für neue Projekte; vorhandene behalten ihre Namen."""
+
+    GOOD = ("Projekt-0099", "a", "7", "Größe Ä.1_x", "Müller und Söhne", "a_", "-a", "a..b", "x" * 64, " ".join(["ab"] * 21))
+    BAD = ("", " a", "a ", "a  b", ".a", "a.", "_a", "x" * 65, "a\n", "a\tb", "a\u00a0b", "a\u200bb", "u\u0308ber", "Andr\u00e9", "\u0430bc",
+           "a (b)", "a&b", "a%b", "a'b", "a`b", "a!b", "a@b", "a~b", "a^b", "a/b", "$(x)", "a\u2013b")
+    # Bisher erlaubt und für vorhandene Projekte weiter in Ordnung
+    EXISTING = ("a  b", "a.", "a (b)", "a&b", "Andr\u00e9", "a'b")
+
+    def test_neue_projekte(self):
+        for name in (*self.GOOD, *self.BAD):
+            with self.subTest(name=name):
+                problems = scaffold.input_problems(options(mode="createProject", ado_project=name, repository=""))
+                self.assertEqual(problems, [] if name in self.GOOD else [scaffold.NEW_PROJECT_RULE])
+                fake = FakeAzureDevOps({("GET", f"{ORG}/_apis/projects/*"): None})
+                run = lambda: quiet(scaffold.run_create_project, fake, create_options(project=name, dry_run=True), lambda s: None)
+                if name in self.GOOD:
+                    self.assertEqual(run()[0], 0)
+                else:
+                    with self.assertRaisesRegex(scaffold.ScaffoldError, "Name eines neuen"):
+                        run()
+                    self.assertEqual(fake.calls, [])
+
+    def test_vorhandene_projekte_wie_bisher(self):
+        for mode in ("new", "migrate", "enableBranchPolicy"):
+            for name in (*self.EXISTING, "_a", ".a", "a/b"):
+                with self.subTest(mode=mode, name=name):
+                    problems = scaffold.input_problems(options(mode=mode, ado_project=name))
+                    self.assertEqual(problems, [] if name in self.EXISTING else ["adoProject: Name eines Azure-DevOps-Projekts."])
 
 
 class CreatedMarkTest(unittest.TestCase):
@@ -2625,7 +2694,7 @@ class ResultTest(unittest.TestCase):
         self.assertEqual(data, {
             "schema": 1, "operationId": "01JGABCDEFGHJKMNPQRSTVWXYZ", "buildId": "3024", "commit": "d" * 40, "policyCommit": None,
             "scaffoldVersion": None, "status": "Succeeded", "mode": "new", "dryRun": False, "name": "kundenportal",
-            "project": {"id": TARGET, "name": "Projekt-0042"}, "repository": "kundenportal", "environments": ["dev", "prod"],
+            "project": {"id": TARGET, "name": "Projekt-0042"}, "projectCreated": None, "repository": "kundenportal", "environments": ["dev", "prod"],
             "serviceConnections": ["sc-kundenportal-dev", "sc-kundenportal-prod"], "pipelineId": "12",
             "firstRun": {"id": "5", "url": "https://dev.azure.com/org/x"}, "permit": None, "handOver": "done", "creation": None,
             "versions": {"seed-pipelines": "v0.26.0", "seed-template": "v0.23.0", "seed-terraform": "v0.22.0"}})
@@ -2652,6 +2721,24 @@ class ResultTest(unittest.TestCase):
             # Ein Ordner statt einer Datei: Lesefehler
             run["SEED_LOCK_FILE"] = work
             self.assertIsNone(version())
+
+    def test_project_created_nur_mit_beleg(self):
+        run = dict(SEED_MODE="createProject", SEED_DRY_RUN="false", SEED_NAME="kundenportal", SEED_PROJECT_ID=TARGET, SEED_CREATED_BY_SCAFFOLD=TARGET)
+        self.assertIs(self.result(**run)["projectCreated"], True)
+        self.assertIs(self.result(**{**run, "SEED_CREATED_BY_SCAFFOLD": "false"})["projectCreated"], False)
+        for change in ({"SEED_CREATED_BY_SCAFFOLD": CENTRAL}, {"SEED_CREATED_BY_SCAFFOLD": "true"}, {"SEED_CREATED_BY_SCAFFOLD": ""},
+                       {"SEED_CREATED_BY_SCAFFOLD": "$(seedCreatedByScaffold)"}, {"SEED_PROJECT_ID": ""}, {"SEED_PROJECT_ID": "$(seedProjectId)"},
+                       {"SEED_PROJECT_ID": "false", "SEED_CREATED_BY_SCAFFOLD": ""}, {"SEED_DRY_RUN": "true"}, {"SEED_DRY_RUN": ""},
+                       {"SEED_MODE": "new"}, {"SEED_MODE": "migrate"}, {"SEED_MODE": "enableBranchPolicy"}):
+            with self.subTest(change=change):
+                self.assertIsNone(self.result(**{**run, **change})["projectCreated"])
+
+    def test_abgabe_abgebrochen(self):
+        for status, value, expected in (("Canceled", "partial", "unknown"), ("Canceled", "done", "done"), ("Canceled", "skipped", "skipped"),
+                                        ("Canceled", "", None), ("Failed", "partial", "partial"), ("Succeeded", "done", "done")):
+            with self.subTest(status=status, value=value):
+                data = self.result(SEED_MODE="new", SEED_NAME="kundenportal", AGENT_JOBSTATUS=status, SEED_HAND_OVER=value)
+                self.assertEqual((data["status"], data["handOver"]), (status, expected))
 
     def test_abgebrochenes_create_project(self):
         for state, until, expected in (("open", "2027-01-08T10:00:00Z", {"state": "open", "retryUntil": "2027-01-08T10:00:00Z"}),
