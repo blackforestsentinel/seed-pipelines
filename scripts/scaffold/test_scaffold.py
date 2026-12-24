@@ -333,7 +333,7 @@ class FakeAz:
             name = value("--name")
             if self.race:
                 self.blobs[name] = self.race
-            if name in self.blobs:
+            if name in self.blobs and "--overwrite" not in args:
                 return subprocess.CompletedProcess(args, 1, "", "ErrorCode:BlobAlreadyExists")
             self.blobs[name] = Path(value("--file")).read_text(encoding="utf-8")
             return subprocess.CompletedProcess(args, 0, "", "")
@@ -1314,6 +1314,528 @@ class ConnectionTest(unittest.TestCase):
         result, out = quiet(scaffold.run_connection, fake, connection_options(dry_run=True))
         self.assertEqual((result, state, checks), (0, [], []))
         self.assertIn("sc-kundenportal-prod würde angelegt", out)
+
+
+# --- policy ------------------------------------------------------------------------------------
+
+REPO_ID = "aaaaaaaa-1111-2222-3333-444444444444"
+TODAY = scaffold.datetime.date(2027, 1, 15)
+
+
+def policy(**rules):
+    """Eine gültige Regeldatei; approvals und pullRequests lassen sich überschreiben."""
+    return {
+        "schema": 1,
+        "versions": {
+            "seed-pipelines": {"default": "v0.26.0", "allowed": ["v0.25.0"], "expiring": {"v0.24.0": "2027-02-28", "v0.23.0": "2027-01-14"}},
+            "seed-template": {"default": "v0.23.0"}, "seed-terraform": {"default": "v0.22.0"},
+        },
+        "rules": {"approvals": {"required": 1, "requesterCanApprove": True, **rules.get("approvals", {})},
+                  "pullRequests": {"minReviewers": 0, "creatorVoteCounts": True, **rules.get("pullRequests", {})}},
+        "projects": rules.get("projects", {}),
+    }
+
+
+def policy_options(**overrides):
+    values = dict(path="policy.json", repository_id=REPO_ID, ado_project="Projekt-0042", approvers=["erika@example.org"],
+                  approver_groups=[], requester_can_approve=True, min_reviewers=0,
+                  versions={"seed-pipelines": "v0.26.0", "seed-template": "v0.23.0", "seed-terraform": "v0.22.0"})
+    values.update(overrides)
+    return scaffold.PolicyOptions(**values)
+
+
+class PolicyTest(unittest.TestCase):
+    def run_policy(self, content, today=TODAY, **overrides):
+        content = content if content is None or isinstance(content, str) else json.dumps(content)
+        item = None if content is None else {"content": content, "commitId": "c" * 40}
+        self.fake = FakeAzureDevOps({("GET", f"{ORG}/{CENTRAL}/_apis/git/repositories/{REPO_ID}/items"): item})
+        return pipeline_output(scaffold.run_policy, self.fake, CENTRAL, policy_options(**overrides), today)
+
+    def rejected(self, expected, content, **overrides):
+        with self.assertRaisesRegex(scaffold.ScaffoldError, expected):
+            self.run_policy(content, **overrides)
+
+    def test_eingehalten_und_vom_aktuellen_main_gelesen(self):
+        result, out = self.run_policy(policy())
+        self.assertEqual((result, variables(out, "seedPolicyCommit")), (0, "c" * 40))
+        url = self.fake.calls[0][1]
+        self.assertIn("path=%2Fpolicy.json&", url)
+        # nie aus dem Checkout oder vom Commit des Laufs
+        self.assertIn("versionDescriptor.version=main&versionDescriptor.versionType=branch", url)
+
+    def test_lockerungen(self):
+        reviews = {"pullRequests": {"minReviewers": 1}}
+        self.rejected("minReviewers: .*mindestens 1, der Lauf hat 0", policy(**reviews))
+        self.rejected("requesterCanApprove", policy(approvals={"requesterCanApprove": False}))
+        for approvers in ([], [" "]):
+            self.rejected("approvers: ", policy(), approvers=approvers)
+
+    def test_strenger_ist_erlaubt(self):
+        rules = policy(approvals={"required": 0}, pullRequests={"minReviewers": 1})
+        for overrides in ({"min_reviewers": 2}, {"min_reviewers": 1, "requester_can_approve": False},
+                          {"min_reviewers": 1, "approvers": []}):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(self.run_policy(rules, **overrides)[0], 0)
+        self.assertEqual(self.run_policy(policy(), approvers=[], approver_groups=["Betrieb"])[0], 0)
+
+    def test_mehr_freigaben_als_das_scaffold_einrichten_kann(self):
+        self.rejected("höchstens 1", policy(approvals={"required": 2}), approvers=["a@example.org", "b@example.org"])
+
+    def test_versionen(self):
+        def versions(tag):
+            return {"versions": {**policy_options().versions, "seed-pipelines": tag}}
+        for tag in ("v0.26.0", "v0.25.0", "v0.24.0"):
+            with self.subTest(tag=tag):
+                self.assertEqual(self.run_policy(policy(), **versions(tag))[0], 0)
+        self.rejected(r"seed-pipelines v0.23.0 ist nicht freigegeben \(abgelaufen am 2027-01-14\)", policy(), **versions("v0.23.0"))
+        self.rejected("seed-pipelines v0.27.0 ist nicht freigegeben", policy(), **versions("v0.27.0"))
+        self.rejected("seed-template main ist nicht", policy(), versions={**policy_options().versions, "seed-template": "main"})
+        # Der letzte Tag gilt noch.
+        self.assertEqual(self.run_policy(policy(), today=scaffold.datetime.date(2027, 1, 14), **versions("v0.23.0"))[0], 0)
+
+    def test_angaben_je_projekt(self):
+        rules = policy(pullRequests={"minReviewers": 1}, projects={"projekt-0042": {"rules": {"pullRequests": {"minReviewers": 0}}}})
+        self.assertEqual(self.run_policy(rules)[0], 0)
+        self.rejected("mindestens 1", rules, ado_project="Projekt-0043")
+        self.rejected("mindestens 2", policy(projects={"Projekt-0042": {"rules": {"pullRequests": {"minReviewers": 2}}}}))
+
+    def test_ohne_lesbare_oder_gueltige_datei_kein_lauf(self):
+        self.rejected("nicht lesbar", None)
+        self.rejected("kein gültiges JSON", "{kaputt")
+        unknown_rule = policy()
+        unknown_rule["rules"]["fourEyes"] = {"required": True}
+        no_versions = policy()
+        del no_versions["versions"]["seed-terraform"]
+        for content, expected in (
+                ([], "JSON-Objekt"), ({**policy(), "schema": 2}, "schema: 1"), ({**policy(), "schema": True}, "schema: 1"),
+                (unknown_rule, "rules.fourEyes: unbekannt"), (no_versions, "versions.seed-terraform.default"),
+                (policy(approvals={"required": True}), "approvals.required: eine ganze Zahl"),
+                (policy(approvals={"required": -1}), "approvals.required: eine ganze Zahl"),
+                (policy(approvals={"requesterCanApprove": "false"}), "requesterCanApprove: true oder false"),
+                (policy(projects={"P": {"approvals": {}}}), "projects.P: ein Objekt mit rules"),
+                (policy(projects={"P": {"rules": {"pullRequests": {"zwei": 2}}}}), "projects.P.rules.pullRequests.zwei: unbekannt")):
+            with self.subTest(expected=expected):
+                self.rejected(expected, content)
+        bad_date = policy()
+        bad_date["versions"]["seed-pipelines"]["expiring"] = {"v0.24.0": "bald"}
+        self.rejected("expiring", bad_date)
+
+    def test_aufruf(self):
+        fake = FakeAzureDevOps({("GET", f"{ORG}/{CENTRAL}/_apis/git/repositories/{REPO_ID}/items"): {"content": json.dumps(policy())}})
+        saved = os.environ.get("SYSTEM_TEAMPROJECTID")
+        self.addCleanup(lambda: os.environ.pop("SYSTEM_TEAMPROJECTID", None) if saved is None else os.environ.update(SYSTEM_TEAMPROJECTID=saved))
+        os.environ["SYSTEM_TEAMPROJECTID"] = CENTRAL
+        argv = ["policy", "--path", "policy.json", "--repository-id", REPO_ID, "--ado-project", "Projekt-0042", "--approvers-json",
+                '["erika@example.org"]', "--requester-can-approve", "true", "--min-reviewers", "0", "--pipelines-version", "v0.26.0",
+                "--template-version", "v0.23.0", "--terraform-version", "v0.22.0"]
+        self.assertEqual(quiet(scaffold.main, argv, lambda: fake)[0], 0)
+        with self.assertRaisesRegex(scaffold.ScaffoldError, "seed-terraform v0.21.0"):
+            quiet(scaffold.main, argv[:-1] + ["v0.21.0"], lambda: fake)
+
+
+# --- permit ------------------------------------------------------------------------------------
+
+class PermitTest(unittest.TestCase):
+    URL = f"{ORG}/{CENTRAL}/_apis/pipelines/pipelinePermissions/repository/{TARGET}.r1"
+
+    def permit(self, routes):
+        self.fake = FakeAzureDevOps({("GET", f"{ORG}/{TARGET}/_apis/git/repositories/kundenportal"): {"id": "r1"}, **routes})
+        result, out = pipeline_output(scaffold.run_permit, self.fake, CENTRAL, TARGET, "kundenportal", "65")
+        self.assertEqual(result, 0)
+        self.assertNotIn("type=error", out)
+        return variables(out, "seedPermit"), out
+
+    def test_erteilt(self):
+        granted, _ = self.permit({("PATCH", self.URL): {}, ("GET", self.URL): {"pipelines": [{"id": 65, "authorized": True}]}})
+        self.assertEqual(granted, "granted")
+        patch = next(c for c in self.fake.calls if c[0] == "PATCH")
+        self.assertEqual(patch[2], {"pipelines": [{"id": 65, "authorized": True}]})
+
+    def test_sonst_bleibt_der_klick(self):
+        cases = {"abgelehnt": {}, "nicht zu sehen": {("PATCH", self.URL): {}, ("GET", self.URL): {"pipelines": [{"id": 64, "authorized": True}]}},
+                 "Repo unsichtbar": {("GET", f"{ORG}/{TARGET}/_apis/git/repositories/kundenportal"): None}}
+        for case, routes in cases.items():
+            with self.subTest(case=case):
+                granted, out = self.permit(routes)
+                self.assertEqual(granted, "manual")
+                self.assertIn("View, Permit", out)
+
+
+# --- hand-over ---------------------------------------------------------------------------------
+
+SCAFFOLD_ID = "b0000000-0000-0000-0000-000000000000"
+MY_SUBJECT = "svc.scaffold"
+MY_DESCRIPTOR = f"Microsoft.TeamFoundation.ServiceIdentity;host:Build:{CENTRAL}"
+ADMINS, CONTRIBS, TEAM = "vssgp.admins", "vssgp.contributors", "vssgp.team"
+ADMINS_ID = "a0000000-0000-0000-0000-00000000000a"
+GIT_NS, BUILD_NS, GROUP_NS = (scaffold.CORE_ACLS[i][0] for i in (1, 2, 3))
+
+
+class FakeOrganization(scaffold.AzureDevOps):
+    """Ein vom Scaffold angelegtes Projekt nach new, wie Azure DevOps es hinterlässt: Mitgliedschaften,
+    Rollen und Zugriffslisten im Speicher. Rollen sind wie dort zugleich Einträge in Zugriffslisten.
+    Schreiben darf das Scaffold nur, solange es Projektadministrator ist; sonst 403."""
+
+    def __init__(self, administrators=(MY_SUBJECT,), stubborn=(), refuse=()):
+        super().__init__(ORG, "token")
+        self.members = {ADMINS: set(administrators), CONTRIBS: {TEAM, "aad.person"}, TEAM: {MY_SUBJECT}}
+        self.environments = {1: "kundenportal-dev", 2: "kundenportal-dev-app"}
+        self.endpoints = {TARGET: ["e-dev", "e-github"], CENTRAL: ["e-github", "e-central"]}
+        env, ep = scaffold.ENVIRONMENT_NAMESPACE, scaffold.ENDPOINT_NAMESPACE
+        self.aces = {(BUILD_NS, f"{TARGET}/12"), (GROUP_NS, f"{TARGET}\\team"),
+                     (scaffold.AREA_NAMESPACE, "vstfs:///Classification/Node/area"),
+                     (scaffold.ITERATION_NAMESPACE, "vstfs:///Classification/Node/iteration"),
+                     (scaffold.ITERATION_NAMESPACE, "vstfs:///Classification/Node/iteration:vstfs:///Classification/Node/sprint"),
+                     (ep, f"endpoints/{TARGET}/e-dev"), (ep, f"endpoints/{TARGET}/e-github"),
+                     (ep, "endpoints/Collection/e-dev"), (ep, "endpoints/Collection/e-github"),
+                     (env, f"Environments/{TARGET}/1"), (env, f"Environments/{TARGET}/2"),
+                     # eigene Rechte im zentralen Projekt und in einem anderen: bleiben
+                     (GIT_NS, f"repoV2/{CENTRAL}"), (BUILD_NS, "anderes/96")}
+        self.keep = {(ep, "endpoints/Collection/e-github"), (GIT_NS, f"repoV2/{CENTRAL}"), (BUILD_NS, "anderes/96")}
+        self.group_roles = {}
+        self.stubborn, self.refuse = set(stubborn), set(refuse)
+        self.log = []
+
+    def request(self, method, url, body=None, missing_ok=False):
+        result = self.answer(method, scaffold.urllib.parse.unquote(url), body)
+        if result is None and not missing_ok:
+            scaffold.fail(f"403 {method} {url}")
+        return result
+
+    def answer(self, method, url, body):
+        path, _, query = url.partition("?")
+        query = dict(part.split("=", 1) for part in query.split("&"))
+        admin = MY_SUBJECT in self.members[ADMINS]
+        if method != "GET":
+            self.log.append((method, path.removeprefix(ORG).removeprefix(VSSPS), query.get("token"), body))
+            if not admin or any(part in url for part in self.refuse):
+                return None
+        if path.endswith("/_apis/connectionData"):
+            return {"authenticatedUser": {"id": SCAFFOLD_ID}}
+        if path == f"{VSSPS}/_apis/identities":
+            return {"value": [{"id": SCAFFOLD_ID, "descriptor": MY_DESCRIPTOR, "subjectDescriptor": MY_SUBJECT}]}
+        if path == f"{ORG}/_apis/projects/{TARGET}":
+            return {"id": TARGET, "name": "Projekt-0099"}
+        if "/graph/descriptors/" in path:
+            return {"value": {PERSON: "aad.person", SCAFFOLD_ID: MY_SUBJECT}.get(path.rsplit("/", 1)[1], "scp.projekt")}
+        if "/graph/storagekeys/" in path:
+            return {"value": ADMINS_ID}
+        if path.endswith("/graph/groups"):
+            return {"value": [{"principalName": f"[Projekt-0099]\\{name}", "descriptor": d} for name, d in
+                              (("Project Administrators", ADMINS), ("Contributors", CONTRIBS), ("Projekt-0099 Team", TEAM))]}
+        if "/graph/memberships/" in path:
+            return self.membership(method, path.split("/memberships/")[1].split("/"), query, admin)
+        if "/securityroles/" in path:
+            return self.role(method, path, body)
+        if "/accesscontrollists/" in path:
+            namespace, token = path.rsplit("/", 1)[1], query["token"]
+            tokens = [t for n, t in sorted(self.aces) if n == namespace and (t == token or t[:len(token) + 1] in (token + "/", token + "\\", token + ":"))]
+            # Wie Azure DevOps: Zur angefragten Identität kommt auch ohne Eintrag eine Zeile mit 0 und 0.
+            rows = [(token, 0)] + [(t, 3) for t in tokens]
+            return {"value": [{"token": t, "acesDictionary": {MY_DESCRIPTOR: {"allow": a, "deny": 0}}} for t, a in rows]}
+        if "/accesscontrolentries/" in path:
+            entry = (path.rsplit("/", 1)[1], query["token"])
+            if entry[1] not in self.stubborn:
+                self.aces.discard(entry)
+            return {}
+        if path.endswith("/distributedtask/environments"):
+            return {"value": [{"id": i, "name": n} for i, n in self.environments.items()]}
+        if path.endswith("/serviceendpoint/endpoints"):
+            return {"value": [{"id": e} for e in self.endpoints[path.split("/")[4]]]}
+        if path.endswith("/wit/classificationnodes"):
+            return {"value": [{"structureType": s, "identifier": s} for s in ("area", "iteration")]}
+        raise AssertionError((method, url))
+
+    def membership(self, method, parts, query, admin):
+        if len(parts) == 1:
+            if query["direction"] == "Up":
+                return {"value": [{"containerDescriptor": c} for c, m in self.members.items() if parts[0] in m]}
+            return {"value": [{"memberDescriptor": m} for m in sorted(self.members[parts[0]])]} if admin else None
+        subject, container = parts
+        if method == "PUT":
+            self.members[container].add(subject)
+        elif method == "DELETE":
+            self.members[container].discard(subject)
+        elif subject not in self.members[container] or not admin:
+            return None
+        return {}
+
+    def role(self, method, path, body):
+        scope, resource = path.split("/scopes/")[1].split("/roleassignments/resources/")
+        project, _, item = resource.partition("_")
+        namespace, token = {
+            scaffold.ENVIRONMENT_ROLE: (scaffold.ENVIRONMENT_NAMESPACE, f"Environments/{project}/{item}"),
+            scaffold.ENDPOINT_ROLE: (scaffold.ENDPOINT_NAMESPACE, f"endpoints/{project}/{item}"),
+            scaffold.ENDPOINT_COLLECTION_ROLE: (scaffold.ENDPOINT_NAMESPACE, f"endpoints/Collection/{item}")}[scope]
+        if method == "PUT":
+            self.group_roles[token] = body[0]
+        elif method == "PATCH" and body == [SCAFFOLD_ID] and token not in self.stubborn:
+            self.aces.discard((namespace, token))
+        rows = [{"identity": {"id": SCAFFOLD_ID}, "role": {"name": "Administrator"}, "access": "assigned"}] if (namespace, token) in self.aces else []
+        rows.append({"identity": {"id": ADMINS_ID}, "role": {"name": "Reader"}, "access": "inherited"})
+        if token in self.group_roles:
+            rows.append({"identity": {"id": self.group_roles[token]["userId"]}, "role": {"name": self.group_roles[token]["roleName"]}, "access": "assigned"})
+        return {"value": rows}
+
+
+class HandOverTest(unittest.TestCase):
+    def hand_over(self, org, created=True, requester=PERSON):
+        """Ausgabe und Fehlertext (None: in Ordnung)."""
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            saved = os.environ.get("TF_BUILD")
+            os.environ["TF_BUILD"] = "True"
+            try:
+                self.assertEqual(scaffold.run_hand_over(org, CENTRAL, TARGET, requester, created, lambda seconds: None), 0)
+                error = None
+            except scaffold.ScaffoldError as caught:
+                error = str(caught)
+            finally:
+                os.environ.pop("TF_BUILD") if saved is None else os.environ.update(TF_BUILD=saved)
+        return out.getvalue(), error
+
+    def test_danach_in_keiner_gruppe_und_ohne_eigene_rechte(self):
+        org = FakeOrganization()
+        out, error = self.hand_over(org)
+        self.assertIsNone(error)
+        self.assertEqual(variables(out, "seedHandOver"), "done")
+        self.assertFalse([group for group, members in org.members.items() if MY_SUBJECT in members])
+        # Nur im Zielprojekt: Rechte im zentralen Projekt und in anderen bleiben.
+        self.assertEqual(org.aces, org.keep)
+        self.assertEqual(org.members[ADMINS], {"aad.person"})
+        self.assertEqual(org.members[CONTRIBS], {TEAM})
+        self.assertEqual(org.group_roles, {f"Environments/{TARGET}/{i}": {"roleName": "Administrator", "userId": ADMINS_ID} for i in (1, 2)})
+
+    def test_reihenfolge(self):
+        org = FakeOrganization()
+        self.hand_over(org)
+        def first(method, part):
+            return next(i for i, call in enumerate(org.log) if call[0] == method and part in call[1])
+        add_admin = first("PUT", f"/memberships/aad.person/{ADMINS}")
+        give_role = [i for i, call in enumerate(org.log) if call[0] == "PUT" and "/securityroles/" in call[1]]
+        removals = [i for i, call in enumerate(org.log) if call[0] in ("PATCH", "DELETE")]
+        self.assertEqual(add_admin, 0)
+        self.assertLess(max(give_role), min(removals))
+        # Zuletzt die eigene Mitgliedschaft in Project Administrators
+        self.assertEqual(org.log[-1][:2], ("DELETE", f"/_apis/graph/memberships/{MY_SUBJECT}/{ADMINS}"))
+        self.assertLess(first("DELETE", f"/memberships/{MY_SUBJECT}/{TEAM}"), len(org.log) - 1)
+
+    def test_ohne_neuen_projektadmin_bleibt_alles(self):
+        org = FakeOrganization(refuse=[f"/memberships/aad.person/{ADMINS}"])
+        before = set(org.aces)
+        out, error = self.hand_over(org)
+        self.assertIsNotNone(error)
+        self.assertIsNone(variables(out, "seedHandOver"))
+        self.assertEqual((org.aces, org.members[ADMINS]), (before, {MY_SUBJECT}))
+
+    def test_aufgenommen_aber_nicht_zu_sehen(self):
+        class Lost(FakeOrganization):
+            def membership(self, method, parts, query, admin):
+                return {} if method == "PUT" else super().membership(method, parts, query, admin)
+        org = Lost()
+        _, error = self.hand_over(org)
+        self.assertIn("behält seine Rechte", error)
+        self.assertFalse([c for c in org.log if c[0] in ("PATCH", "DELETE")])
+
+    def test_environment_ohne_neuen_administrator_bleibt_alles(self):
+        class Lost(FakeOrganization):
+            def role(self, method, path, body):
+                return super().role("GET" if method == "PUT" else method, path, body)
+        org = Lost()
+        out, error = self.hand_over(org)
+        self.assertIn("kundenportal-dev: Project Administrators ist dort", error)
+        self.assertIsNone(variables(out, "seedHandOver"))
+        self.assertFalse([c for c in org.log if c[0] in ("PATCH", "DELETE")])
+
+    def test_vorhandener_projektadmin_die_person_bekommt_keine_rechte(self):
+        org = FakeOrganization(administrators=(MY_SUBJECT, "aad.leitung"))
+        out, error = self.hand_over(org)
+        self.assertIsNone(error)
+        self.assertEqual(org.members[ADMINS], {"aad.leitung"})
+        self.assertIn("aad.person", org.members[CONTRIBS])
+        self.assertEqual(org.aces, org.keep)
+
+    def test_person_schon_projektadmin_verlaesst_contributors(self):
+        org = FakeOrganization(administrators=(MY_SUBJECT, "aad.person"))
+        self.assertIsNone(self.hand_over(org)[1])
+        self.assertNotIn("aad.person", org.members[CONTRIBS])
+
+    def test_nicht_selbst_angelegtes_projekt_bleibt_unveraendert(self):
+        org = FakeOrganization(administrators=(MY_SUBJECT, "aad.leitung"))
+        out, error = self.hand_over(org, created=False)
+        self.assertIsNone(error)
+        self.assertEqual((variables(out, "seedHandOver"), org.log), ("skipped", []))
+
+    def test_rollen_api_lehnt_ab_dann_ueber_die_zugriffsliste(self):
+        org = FakeOrganization()
+        original = org.role
+        org.role = lambda method, path, body: None if method == "PATCH" else original(method, path, body)
+        self.assertIsNone(self.hand_over(org)[1])
+        self.assertEqual(org.aces, org.keep)
+
+    def test_reste_werden_genannt_und_der_lauf_scheitert(self):
+        org = FakeOrganization(stubborn=[f"{TARGET}\\team"])
+        out, error = self.hand_over(org)
+        self.assertEqual(variables(out, "seedHandOver"), "partial")
+        self.assertIn(f"Gruppen und Teams: {TARGET}\\team", error)
+        self.assertNotIn("Environments", error)
+        # Trotz Rest nicht mehr Projektadministrator.
+        self.assertNotIn(MY_SUBJECT, org.members[ADMINS])
+
+    def test_eigene_mitgliedschaft_bleibt(self):
+        org = FakeOrganization(refuse=[f"/memberships/{MY_SUBJECT}/{ADMINS}"])
+        out, error = self.hand_over(org)
+        self.assertEqual(variables(out, "seedHandOver"), "partial")
+        self.assertIn("Mitglied von Project Administrators", error)
+
+    def test_unlesbare_zugriffsliste_gilt_nicht_als_leer(self):
+        class Blind(FakeOrganization):
+            def answer(self, method, url, body):
+                return None if f"/accesscontrollists/{self.hidden}" in url else super().answer(method, url, body)
+        org = Blind()
+        org.hidden = GIT_NS
+        out, error = self.hand_over(org)
+        self.assertIn("Git (nicht prüfbar)", error)
+        org = Blind()
+        org.hidden = scaffold.OTHER_ACLS[0][0]
+        out, error = self.hand_over(org)
+        self.assertIsNone(error)
+        self.assertIn("Nicht prüfbar", out)
+
+    def test_lauf_ohne_person(self):
+        _, error = self.hand_over(FakeOrganization(), requester=SCAFFOLD_ID)
+        self.assertIn("projectAdministrators setzen", error)
+
+
+class HandedOverTest(unittest.TestCase):
+    """Ein erneuter Lauf gegen ein abgegebenes Projekt endet mit klarer Meldung, bevor er etwas ändert."""
+
+    SINCE = "2027-01-15T10:00:00Z"
+
+    def test_state_und_mark(self):
+        az = FakeAz({REGISTRY: json.dumps({"projectId": TARGET, "adoProject": "Projekt-0042", "createdByScaffold": True})})
+        storage = scaffold.Storage(az, "st", "c")
+        _, out = pipeline_output(scaffold.run_state, storage, "kundenportal", "Projekt-0042")
+        self.assertIsNone(variables(out, "seedHandedOver"))
+        quiet(scaffold.run_mark, storage, "kundenportal", TARGET, "17")
+        entry = json.loads(az.blobs[REGISTRY])
+        self.assertEqual((entry["projectId"], entry["createdByScaffold"], entry["handedOverBuildId"]), (TARGET, True, "17"))
+        _, out = pipeline_output(scaffold.run_state, storage, "kundenportal", "projekt-0042")
+        self.assertEqual(variables(out, "seedHandedOver"), entry["handedOver"])
+        # Derselbe Seed-Name für ein anderes Projekt: Das meldet reserve.
+        _, out = pipeline_output(scaffold.run_state, storage, "kundenportal", "Projekt-0099")
+        self.assertIsNone(variables(out, "seedHandedOver"))
+
+    def test_mark_nur_am_eigenen_eintrag(self):
+        for blobs in ({}, {REGISTRY: json.dumps({"projectId": "anders"})}):
+            az = FakeAz(blobs)
+            with self.subTest(blobs=blobs), self.assertRaisesRegex(scaffold.ScaffoldError, "gehört zu einem anderen"):
+                scaffold.run_mark(scaffold.Storage(az, "st", "c"), "kundenportal", TARGET, "17")
+            self.assertEqual(az.blobs, blobs)
+
+    def test_projekt_nicht_mehr_sichtbar(self):
+        for mode in scaffold.MODES:
+            fake = FakeAzureDevOps({})
+            with self.subTest(mode=mode), self.assertRaisesRegex(scaffold.ScaffoldError, f"seit {self.SINCE} abgegeben.*nichts geändert"):
+                quiet(scaffold.run_check, fake, options(mode=mode, handed_over=self.SINCE), CENTRAL)
+            self.assertEqual({method for method, _, _ in fake.calls}, {"GET"})
+
+    def visible(self, member):
+        routes = base_routes()
+        routes.update({
+            ("GET", f"{ORG}/_apis/connectionData"): {"authenticatedUser": {"id": SCAFFOLD_ID}},
+            ("GET", f"{VSSPS}/_apis/graph/descriptors/*"): {"value": "scp.projekt"},
+            ("GET", f"{VSSPS}/_apis/graph/groups"): {"value": [
+                {"principalName": "[Projekt-0042]\\Project Administrators", "descriptor": ADMINS},
+                {"principalName": "[Projekt-0042]\\Sentinel Seed Scaffold", "descriptor": "vssgp.optin"},
+                {"principalName": "[Projekt-0042]\\Contributors", "descriptor": CONTRIBS}]},
+            ("GET", f"{VSSPS}/_apis/graph/memberships/{MY_SUBJECT}/{member}"): {}})
+        identities = routes[("GET", f"{VSSPS}/_apis/identities")]
+        routes[("GET", f"{VSSPS}/_apis/identities")] = lambda url, body: (
+            {"value": [{"descriptor": MY_DESCRIPTOR, "subjectDescriptor": MY_SUBJECT}]} if f"identityIds={SCAFFOLD_ID}" in url else identities(url, body))
+        return FakeAzureDevOps(routes)
+
+    def test_projekt_noch_sichtbar_aber_ohne_rechte(self):
+        with self.assertRaisesRegex(scaffold.ScaffoldError, "abgegeben"):
+            quiet(scaffold.run_check, self.visible(CONTRIBS), options(handed_over=self.SINCE), CENTRAL)
+
+    def test_wieder_freigeschaltet(self):
+        for group in (ADMINS, "vssgp.optin"):
+            with self.subTest(group=group):
+                result, out = quiet(scaffold.run_check, self.visible(group), options(handed_over=self.SINCE), CENTRAL)
+                self.assertEqual(result, 0)
+                self.assertIn("wieder freigeschaltet", out)
+
+    def test_nicht_gesetzte_variable(self):
+        # Ohne Vermerk bleibt $(seedHandedOver) stehen und gilt als nicht abgegeben.
+        saved = os.environ.get("SYSTEM_TEAMPROJECTID")
+        self.addCleanup(lambda: os.environ.pop("SYSTEM_TEAMPROJECTID", None) if saved is None else os.environ.update(SYSTEM_TEAMPROJECTID=saved))
+        os.environ["SYSTEM_TEAMPROJECTID"] = CENTRAL
+        argv = ["check", "--name", "kundenportal", "--mode", "new", "--ado-project", "Projekt-0042", "--repository", "kundenportal",
+                "--requester-id", PERSON, "--environments-json", '["dev"]', "--handed-over"]
+        self.assertEqual(quiet(scaffold.main, argv + ["$(seedHandedOver)"], lambda: FakeAzureDevOps(base_routes()))[0], 0)
+        with self.assertRaisesRegex(scaffold.ScaffoldError, "abgegeben"):
+            quiet(scaffold.main, argv + [self.SINCE], lambda: FakeAzureDevOps({}))
+
+
+class CreatedMarkTest(unittest.TestCase):
+    """createdByScaffold in der Registry entscheidet, ob hand-over ein Projekt anfasst."""
+
+    def reserve(self, az, **overrides):
+        _, out = pipeline_output(scaffold.run_reserve, reserve_options(**overrides), az)
+        return variables(out, "seedProjectCreated")
+
+    def test_nur_wenn_der_lauf_das_projekt_angelegt_hat(self):
+        for mode, created, expected in (("createProject", True, True), ("createProject", False, None), ("new", True, None)):
+            az = FakeAz()
+            with self.subTest(mode=mode, created=created):
+                self.assertEqual(self.reserve(az, mode=mode, created=created), "true" if expected else "false")
+                self.assertEqual(json.loads(az.blobs[REGISTRY]).get("createdByScaffold"), expected)
+
+    def test_new_liest_den_vermerk(self):
+        entry = {"projectId": TARGET, "adoProject": "Projekt-0042"}
+        for extra, expected in (({}, "false"), ({"createdByScaffold": True}, "true"), ({"createdByScaffold": "true"}, "false"),
+                                ({"createdByScaffold": True, "handedOver": "2027-01-15T10:00:00Z"}, "false")):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.reserve(FakeAz({REGISTRY: json.dumps({**entry, **extra})}), created=True), expected)
+
+    def test_create_project_meldet_nur_eigene_anlage(self):
+        for exists, expected in ((False, "true"), (True, "false")):
+            with self.subTest(exists=exists):
+                _, out = pipeline_output(scaffold.run_create_project, FakeAzureDevOps(create_routes(exists=exists)), create_options(), lambda s: None)
+                self.assertEqual(variables(out, "seedProjectCreated"), expected)
+
+
+# --- result ------------------------------------------------------------------------------------
+
+class ResultTest(unittest.TestCase):
+    def result(self, **env):
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "scaffold-result", "scaffold-result.json")
+            self.assertEqual(quiet(scaffold.run_result, path, env)[0], 0)
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+
+    def test_nach_new(self):
+        data = self.result(
+            SEED_OPERATION_ID="01JGABCDEFGHJKMNPQRSTVWXYZ", BUILD_BUILDID="3024", BUILD_SOURCEVERSION="d" * 40, AGENT_JOBSTATUS="Succeeded",
+            SEED_MODE="new", SEED_DRY_RUN="false", SEED_NAME="kundenportal", SEED_ENVIRONMENTS='["dev","prod"]', SEED_PROJECT_ID=TARGET,
+            SEED_PROJECT_NAME="Projekt-0042", SEED_REPOSITORY="kundenportal", SEED_PIPELINE_ID="12", SEED_FIRST_RUN_ID="5",
+            SEED_FIRST_RUN_URL="https://dev.azure.com/org/x", SEED_PERMIT="$(seedPermit)", SEED_HAND_OVER="done",
+            SEED_PIPELINES_VERSION="v0.26.0", SEED_TEMPLATE_REF="v0.23.0", SEED_TERRAFORM_VERSION="v0.22.0")
+        self.assertRegex(data.pop("generatedAt"), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        self.assertEqual(data, {
+            "schema": 1, "operationId": "01JGABCDEFGHJKMNPQRSTVWXYZ", "buildId": "3024", "commit": "d" * 40, "policyCommit": None,
+            "status": "Succeeded", "mode": "new", "dryRun": False, "name": "kundenportal",
+            "project": {"id": TARGET, "name": "Projekt-0042"}, "repository": "kundenportal", "environments": ["dev", "prod"],
+            "serviceConnections": ["sc-kundenportal-dev", "sc-kundenportal-prod"], "pipelineId": "12",
+            "firstRun": {"id": "5", "url": "https://dev.azure.com/org/x"}, "permit": None, "handOver": "done",
+            "versions": {"seed-pipelines": "v0.26.0", "seed-template": "v0.23.0", "seed-terraform": "v0.22.0"}})
+
+    def test_nach_einem_fehler_im_ersten_schritt(self):
+        data = self.result(AGENT_JOBSTATUS="Failed", SEED_MODE="new", SEED_DRY_RUN="true", SEED_NAME="kundenportal",
+                           SEED_ENVIRONMENTS='["dev"]', SEED_ADO_PROJECT="Projekt-0042", SEED_PROJECT_ID="$(seedProjectId)",
+                           SEED_PROJECT_NAME="$(seedProjectName)", SEED_PIPELINE_ID="$(pipelineId)")
+        self.assertEqual((data["status"], data["dryRun"], data["project"], data["serviceConnections"], data["firstRun"]),
+                         ("Failed", True, {"id": None, "name": "Projekt-0042"}, [], None))
 
 
 # --- Aufruf ------------------------------------------------------------------------------------

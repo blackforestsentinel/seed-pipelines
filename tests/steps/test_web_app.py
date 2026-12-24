@@ -44,7 +44,9 @@ class WiringTests(unittest.TestCase):
         self.assertLess(checks, position("displayName: dotnet build"))
         self.assertLess(checks, position("- script: npm ci"))
         # Node richtet das Template genau einmal ein, für Frontend und Erweiterung.
-        self.assertEqual(WEB_APP.count("- task: UseNode@1"), 1)
+        # Die Jobs weiterer Webseiten laufen auf eigenen Agents und brauchen es selbst.
+        build_job = WEB_APP[:position("- job: site_${{ site.name }}")]
+        self.assertEqual(build_job.count("- task: UseNode@1"), 1)
         self.assertIn("- ${{ if or(parameters.frontend, parameters.extension.path) }}:\n              - task: UseNode@1",
                       WEB_APP)
 

@@ -21,7 +21,7 @@ resources:
     - repository: seed
       type: github
       name: blackforestsentinel/seed-pipelines
-      ref: refs/tags/v0.25.0
+      ref: refs/tags/v0.26.0
       endpoint: github-blackforestsentinel
 
 extends:
@@ -44,6 +44,9 @@ extends:
       protectedPath: api/me                       # mit sso: 401 ohne Token erwartet
     # pool: Default                               # eigener Agent-Pool, siehe Eigene Agents
     # frontend: false                             # Projekt ohne Frontend (nur API)
+    # additionalSites:                            # weitere Webseite mit eigener Adresse, siehe unten
+    #   - name: admin
+    #     path: admin-seite
     # extension:                                  # Browser-Erweiterung als zweiter Client, siehe unten
     #   path: extension
     # preBuildSteps:                              # vor dem Restore, etwa privater Feed, siehe unten
@@ -75,7 +78,7 @@ Umgebungen laufen in der Reihenfolge der Liste nacheinander.
 
 Eine Plan-Datei enthält den State samt aller sensiblen Werte im Klartext, etwa den Deployment-Token der Static Web App. Als Artefakt am Lauf könnte sie jeder laden, der die Pipeline lesen darf, und mit dem Token eigene Inhalte auf die Web-App deployen. Der Plan liegt deshalb im Container des Terraform-States unter `plans/<project>/<env>/<Build.BuildId>.tfplan`; dort kommt nur hin, wer auch den State lesen darf. `apply_<env>` lädt ihn von dort und löscht ihn nach dem Apply. Pläne, die nie angewendet werden (Freigabe abgelehnt oder abgelaufen), löscht der nächste Plan derselben Umgebung nach 31 Tagen. Die Deployment-Identität braucht dafür keine weiteren Rechte: `Storage Blob Data Contributor` auf dem Container hat sie aus dem Onboarding. Die Identitäten aus dem [zentralen Scaffold](#scaffold-seed-projekte-in-selbstbedienung) erreichen je Umgebung nur `<project>/<env>.tfstate` und `plans/<project>/<env>/`.
 
-Den Deployment-Token selbst setzt `deploy_<env>` bei jedem Deploy zurück (`az staticwebapp secrets reset-api-key`), unmittelbar bevor er ihn für den Deploy der Static Web App liest. `azurerm_static_web_app` liest den Token beim Plan mit; seine Kopien im State und in Plan-Dateien gelten deshalb nach dem nächsten Deploy der Umgebung nicht mehr. Der neue Token steht nur in einer geheimen Variable des Jobs. Ein anderer Weg, der mit dem Token deployt (etwa eine zweite Pipeline), funktioniert damit nicht mehr.
+Den Deployment-Token selbst setzt `deploy_<env>` bei jedem Deploy zurück (`az staticwebapp secrets reset-api-key`), unmittelbar bevor er ihn für den Deploy der Static Web App liest. `azurerm_static_web_app` liest den Token beim Plan mit; seine Kopien im State und in Plan-Dateien gelten deshalb nach dem nächsten Deploy der Umgebung nicht mehr. Der neue Token steht nur in einer geheimen Variable des Jobs. Ein anderer Weg, der mit dem Token deployt (etwa eine zweite Pipeline), funktioniert damit nicht mehr. Direkt nach dem letzten Deploy dieses Jobs verwirft ein eigener Schritt den Token noch einmal, auch nach einem Fehler oder Abbruch und ohne den neuen zu lesen: Er gilt nur für die Deploy-Schritte. Auf die ausgelieferten Seiten hat das keinen Einfluss.
 
 Bis v0.10.0 lag der Plan als Artefakt `tfplan_<env>` am Lauf. Die Tokens in diesen alten Artefakten werden mit dem ersten Deploy ab v0.15.0 ungültig; wer eine ältere Version nutzt, setzt sie nach dem Umstieg von Hand zurück (`az staticwebapp secrets reset-api-key --name <swa> --resource-group <rg>`). Die übrigen Schlüssel im State (Storage, Application Insights) sind ohne Wirkung, weil die Seed-Module Shared Key und lokale Anmeldung abschalten.
 
@@ -529,6 +532,13 @@ $common = @{
   -TemplateParameters @{ validationOnly = 'true' } `
   -ExpectBuildSteps 'Eigene Deploy-Schritte prüfen', 'dotnet test' `
   -AbsentBuildSteps 'Artefakt worker-image (Beispiel)' -AbsentText 'SEED_PROJECT_YAML'
+# Weitere Webseite: Prüfung der Form im Build, eigener Job, zweiter Deploy, dann Token verwerfen
+./tests/preview/Invoke-SeedPipelinePreview.ps1 @common -YamlPath tests/preview/additional-sites.yml `
+  -ExpectBuildSteps 'project.yaml abgleichen', 'Weitere Webseiten prüfen', 'Artefakt web', `
+    'Fertige Seite prüfen, Prüfsummen', 'Artefakt web_admin' `
+  -ExpectDeploySteps 'Static Web App deployen', 'Webseite admin deployen', `
+    'Deployment-Token der Static Web App verwerfen', 'Smoke-Test Frontend', 'Smoke-Test Webseite admin' `
+  -ExpectText 'job: site_admin'
 # Prüfung des Custom Connectors: nach terraform plan der Job connector_check, vor jeder Freigabe
 ./tests/preview/Invoke-SeedPipelinePreview.ps1 @common -YamlPath tests/preview/custom-connector.yml `
   -TemplateParameters @{ allowBreakingConnectorChanges = 'true' } `
@@ -550,6 +560,7 @@ $common = @{
 - **CORS** (nur mit Frontend): Preflight vom Ursprung der Static Web App ist erlaubt, von einem fremden Ursprung nicht.
 - **Token-Pflicht** (nur mit `sso: true` und `smokeTest.protectedPath`): Die angegebene Function ohne `[AllowAnonymous]` antwortet ohne Token mit 401. Das Template trägt dafür `api/me` ein.
 - **Frontend:** Startseite und `config.json` erreichbar, `Content-Security-Policy`-Header vorhanden und ohne Platzhalter.
+- **Weitere Webseiten** (nur mit `additionalSites`): jede Datei mit dem SHA-256 aus dem Build und alle `globalHeaders`, die Content-Security-Policy im genauen Wortlaut. Bis zu 3 Minuten lang, solange noch die alte Fassung antwortet.
 
 Weitere Prüfungen je Feature kommen als eigener Schritt in `smoke-test.yml`, geschaltet über `condition: eq(variables['feature.<name>'], 'true')`. Der erste Schritt setzt diese Variablen aus `features` in `project.yaml`, das so die einzige Wahrheit bleibt. Projektspezifische Angaben wie Pfade kommen über den Parameter `smokeTest`.
 
@@ -730,6 +741,23 @@ Der Smoke-Test prüft, dass das Frontend einen `Content-Security-Policy`-Header 
 
 Mit `frontend: false` (passend zu `hosting.staticWebApp: none` in `project.yaml`) entfallen der Frontend-Build, `config.json`, das Deployment-Token und der Deploy der Static Web App; der Smoke-Test prüft nur die API. Der Ordner `frontend/` wird nicht gebraucht und darf fehlen. Passen Flag und `project.yaml` nicht zusammen, bricht `build` mit einer Fehlermeldung ab.
 
+### Weitere Webseiten
+
+`additionalSites` rollt neben dem Frontend weitere, unabhängige Webseiten aus, jede mit eigener Adresse und damit eigenem Ursprung im Browser: getrennter Speicher, eigene Content-Security-Policy. Gedacht ist das für kleine Seiten, die nicht mit dem Frontend zusammen ausgeliefert werden sollen. Technisch sind es benannte Umgebungen derselben Static Web App (`https://<app>-<name>.<region>.<n>.azurestaticapps.net`); wie viele der Tarif erlaubt, nennt die Doku von Azure Static Web Apps (Quotas, Staging environments).
+
+```yaml
+additionalSites:
+  - name: admin            # a-z und 0-9, Buchstabe zuerst, höchstens 16 Zeichen
+    path: admin-seite      # eigenes npm-Projekt mit package-lock.json, npm test und npm run build
+    # outputPath: dist     # Ausgabe von npm run build unter path
+```
+
+- **Build:** Jede Seite baut ein eigener Job auf frischem Agent, nach dem Job `build` (dessen npm-Prüfung alle `package-lock.json` im Repo umfasst), mit `npm ci --ignore-scripts`, `npm test` und `npm run build`. `preBuildSteps` und `extraBuildSteps` laufen dort nicht; Pakete aus einem privaten Feed gehen deshalb nicht. Pull Requests bauen und testen die Seiten mit.
+- **Artefakt `web_<name>`:** der Ordner `site/` und daneben `sha256sums.txt` mit jeder Datei. Das Template ändert daran nichts mehr: Es gibt keine `config.json` und keinen Platzhalter `__API_ORIGIN__`. Alle Umgebungen bekommen dieselben Dateien.
+- **Security-Header:** `staticwebapp.config.json` mit `globalHeaders` und einer Content-Security-Policy ist Pflicht, sonst scheitert schon der Build.
+- **Deploy:** im Job des Frontends, unter derselben Freigabe. Danach vergleicht der Smoke-Test die Adresse mit dem Build. Eine Seite, die aus `additionalSites` verschwindet, löscht das Template nicht: `az staticwebapp environment delete --name <app> --environment-name <name>`.
+- **API:** CORS erlaubt nur das Frontend. Ruft eine weitere Seite die API auf, gehört ihr Ursprung in die CORS-Einstellungen des Projekts, für die Anmeldung auch in die Redirect-URIs.
+
 ### Eigene Domains
 
 Hat die Static Web App eigene Domains (`hosting.customDomains`, Modul `core` aus seed-terraform), meldet `deploy_<env>` jede Domain, die Azure noch nicht validiert hat, als Warnung mit den nötigen DNS-Einträgen (TXT `_dnsauth.<domain>` und CNAME). Ist die Domain bereit, verschwindet die Warnung.
@@ -739,7 +767,7 @@ Hat die Static Web App eigene Domains (`hosting.customDomains`, Modul `core` aus
 [`onboarding/Initialize-SeedTenant.ps1`](onboarding/Initialize-SeedTenant.ps1) richtet einmal je Subscription und Azure-DevOps-Projekt alles ein, was Seed-Projekte brauchen. Es läuft mit dem `az`-Login einer Person, die Owner der Subscription, Global Administrator (oder Privileged Role Administrator) und Projektadministrator in Azure DevOps ist. Jeder Schritt prüft zuerst und legt nur an, was fehlt; mit `-DryRun` zeigt das Skript nur an, was fehlt.
 
 ```powershell
-git clone --branch v0.25.0 https://github.com/blackforestsentinel/seed-pipelines.git
+git clone --branch v0.26.0 https://github.com/blackforestsentinel/seed-pipelines.git
 cd seed-pipelines
 ./onboarding/Initialize-SeedTenant.ps1 -SubscriptionId <id> `
   -AzureDevOpsOrganization https://dev.azure.com/<org> -AzureDevOpsProject <projekt> `
@@ -769,10 +797,10 @@ Das Verbot trifft auch jede weitere Identität, der „Create tag“ in den Zugr
 **Versionswechsel mit Required template:** Die Prüfung kennt nur die Tags, die sie nennt. Vor dem Merge eines Pull Requests, der `ref` eines Projekts auf einen neuen Tag hebt, den Tag deshalb ergänzen, sonst scheitert der erste Lauf auf `main` an der Prüfung (PR-Läufe nicht, sie nutzen die Service Connection nicht):
 
 ```powershell
-# ergänzt v0.25.0, vorhandene Tags bleiben
-./onboarding/Initialize-SeedTenant.ps1 <Parameter wie beim Onboarding> -SeedPipelinesVersion v0.25.0 -DryRun
+# ergänzt v0.26.0, vorhandene Tags bleiben
+./onboarding/Initialize-SeedTenant.ps1 <Parameter wie beim Onboarding> -SeedPipelinesVersion v0.26.0 -DryRun
 # bzw. für ein migriertes Projekt
-./onboarding/Initialize-SeedProject.ps1 <Parameter wie beim Einrichten> -RequiredTemplateRefs v0.24.0,v0.25.0 -DryRun
+./onboarding/Initialize-SeedProject.ps1 <Parameter wie beim Einrichten> -RequiredTemplateRefs v0.25.0,v0.26.0 -DryRun
 ```
 
 Ohne `-DryRun` wiederholen, dann mergen. Sind alle Projekte umgestellt, entfernt ein Lauf mit `-RequiredTemplateRefs <neuer Tag>` die alten. Von Hand geht es auch: Service Connection, „Approvals and checks“, „Required template“, Eintrag mit dem neuen Ref ergänzen.
@@ -893,6 +921,89 @@ Ohne `environmentTargets` entsteht dasselbe, nur alles in der Subscription des S
 
 Die Ressourcen eines Projekts in einer neuen Subscription brauchen dort registrierte Ressourcenanbieter; die Identität einer Umgebung darf sie nicht registrieren (nur Rechte auf ihrer Resource Group). seed-template registriert `Microsoft.Logic` und `Microsoft.EventGrid` über den Provider; in einer frischen Subscription gegebenenfalls einmal von Hand registrieren (`az provider register --namespace <Anbieter> --subscription <id>`).
 
+### Gehärtetes Scaffold
+
+Wer die Parameter dieses Abschnitts nicht setzt, behält das bisherige Verhalten. Sie gehören fest in die Pipeline-Datei des Scaffold-Repos unter `extends.parameters`, nicht in dessen Startparameter; nur `operationId` gibt der Start mit.
+
+```yaml
+# seed-scaffold/<datei>.yml, ohne resources.repositories
+extends:
+  template: seed/templates/scaffold.yml           # Kopie im selben Repo, ohne @
+  parameters:
+    scriptSource: self                            # Skripte ebenfalls von dort
+    policyPath: policy.json                       # Regeln, gelesen von main
+    handOver: true                                # Rechte nach new abgeben
+    permitRepository: true                        # createProject: Permit für das neue Repo
+    resultArtifact: true                          # Artefakt scaffold-result
+    operationId: ${{ trim(parameters.operationId) }}
+    # … übrige Parameter wie in scaffold/central-pipelines.yml
+```
+
+#### Template und Skripte im Scaffold-Repo
+
+Mit `scriptSource: self` kommt alles, was ein Lauf ausführt, aus dem Scaffold-Repo und damit durch dessen Branch-Policy. Das Repo enthält unter `seed/` eine unveränderte Kopie eines Releases von seed-pipelines. Sie entsteht nur mit [`scripts/scaffold/vendor.py`](scripts/scaffold/vendor.py):
+
+```bash
+# beim ersten Mal aus einem Checkout von seed-pipelines daneben, im Repo seed-scaffold
+python3 ../seed-pipelines/scripts/scaffold/vendor.py update --ref v0.26.0
+# danach mit der Kopie selbst
+python3 seed/scripts/scaffold/vendor.py update --ref v0.27.0
+# im Review: Branch gegen seed.lock.json und gegen den Tag auf GitHub
+python3 seed/scripts/scaffold/vendor.py verify --remote --at origin/<branch>
+```
+
+`update` ersetzt `seed/` durch genau den Inhalt des Tags und hält Repo, Tag, Commit und Git-Tree in `seed.lock.json` fest. `verify` vergleicht den Tree: Eine geänderte, fehlende oder zusätzliche Datei fällt auf, mit `--remote` auch eine angepasste `seed.lock.json` und ein verschobener Tag. Für das Review am besten das Skript aus einem eigenen Checkout von seed-pipelines nehmen, nicht das aus dem geprüften Branch.
+
+An der Service Connection des Scaffolds bleibt die Branch-Prüfung, erlaubt ist dann nur noch `refs/heads/main`. Die Prüfung „Required template“ entfällt: Sie bezieht sich auf ein Template in einem anderen Repo. Ihre Aufgabe übernehmen die Branch-Policy des Scaffold-Repos und die Pipeline-Berechtigung der Service Connection. Ein erneuter Lauf von `Initialize-SeedTenant.ps1 -CentralScaffold` setzt beide Prüfungen auf die Fassung mit Tag zurück; danach wieder umstellen.
+
+#### Regeldatei
+
+`policyPath` nennt eine JSON-Datei im Scaffold-Repo. Jeder Lauf liest sie vom **aktuellen `main`**, auch wenn er selbst auf einem anderen Commit läuft, und bricht als Erstes ab, wenn seine Eingaben lockerer sind; strengere sind erlaubt. Fehlt die Datei, ist sie ungültig oder enthält sie eine unbekannte Regel, läuft nichts.
+
+```json
+{
+  "schema": 1,
+  "versions": {
+    "seed-pipelines": { "default": "v0.26.0", "allowed": ["v0.25.0"], "expiring": { "v0.24.0": "2027-03-31" } },
+    "seed-template": { "default": "v0.23.0" },
+    "seed-terraform": { "default": "v0.22.0" }
+  },
+  "rules": {
+    "approvals": { "required": 1, "requesterCanApprove": true },
+    "pullRequests": { "minReviewers": 0, "creatorVoteCounts": true }
+  },
+  "projects": {
+    "Beispielprojekt": { "rules": { "pullRequests": { "minReviewers": 1 } } }
+  }
+}
+```
+
+- **`versions`:** `pipelinesVersion`, `templateRef` und `terraformModuleVersion` müssen `default` sein, in `allowed` stehen oder in `expiring` mit einem letzten Tag, der noch nicht vorbei ist (UTC).
+- **`approvals.required`:** ab 1 braucht der Lauf `approvers` oder `approverGroups`. Mehr als 1 lehnt das Scaffold ab, weil es je Environment genau eine Freigabe einrichtet.
+- **`approvals.requesterCanApprove: false`** und **`pullRequests.minReviewers`** begrenzen die gleichnamigen Parameter. `creatorVoteCounts` begrenzt nichts: Das Scaffold zählt die eigene Stimme nie. Mit `minReviewers: 1` braucht ein Pull Request deshalb immer eine zweite Person.
+- **`projects`** überschreibt einzelne Regeln für ein Azure-DevOps-Projekt, in beide Richtungen.
+- Weitere Schlüssel auf der obersten Ebene ignoriert das Scaffold.
+
+#### Rechteabgabe
+
+Mit `handOver: true` gibt das Scaffold am Ende von `new` seine Rechte in einem Azure-DevOps-Projekt ab, das es **selbst angelegt** hat (`createProject`; Vermerk `createdByScaffold` in der Registry). In allen anderen Projekten ändert es nichts: Dort hat ein Projektadmin die Rechte vergeben und nimmt sie auch zurück. Projekte, die vor der Umstellung entstanden sind, haben den Vermerk nicht.
+
+1. Nennt `projectAdministrators` niemanden, wird die startende Person Projektadministrator. Erst wenn ein anderer Projektadministrator zu sehen ist, geht es weiter.
+2. Die Rolle Administrator an den Environments geht an die Gruppe *Project Administrators*.
+3. Eigene Rollen an Environments und Service Connections, Mitgliedschaften (Team) und eigene Einträge in den Zugriffslisten (Pipeline, Repo, Team, Bereiche) entfallen.
+4. Ist die startende Person Projektadministrator, verlässt sie `Contributors`: Die Verbote dieser Gruppe am Repo gingen sonst vor.
+5. Das Scaffold sieht nach, was geblieben ist, und verlässt zuletzt *Project Administrators*.
+
+Scheitert Schritt 1 oder 2, ist nichts abgegeben, und der Lauf lässt sich wiederholen. Bleibt danach etwas übrig, scheitert der Lauf und nennt jeden Eintrag; das Projekt ist dann fertig eingerichtet, und ein Projektadmin entfernt den Rest unter Project settings (Permissions, bei Service Connections und Environments unter Security).
+
+Die Registry hält die Abgabe fest (`handedOver`). Ein weiterer Lauf gegen das Projekt endet mit dieser Auskunft, bevor er etwas ändert. Soll das Scaffold dort noch einmal arbeiten, etwa für eine weitere Umgebung, schaltet ein Projektadmin es mit dem [Opt-in](#vorhandene-projekte-opt-in-mit-einem-klick) frei und nimmt es danach selbst wieder heraus.
+
+#### Permit, Ergebnis und Vorgangskennung
+
+- **`permitRepository`** erteilt im Lauf mit `createProject` die Freigabe des neuen Repos für diese Pipeline (Weg J, Schritt 4). Gelingt das nicht, steht es im Log, und es bleibt beim Klick.
+- **`resultArtifact`** veröffentlicht `scaffold-result.json` als Artefakt `scaffold-result`, auch nach einem Fehler: Status, Modus, Projekt, Repo, Pipeline, Service Connections, erster Lauf, Versionen und der Commit der Regeldatei; keine Personen, keine Geheimnisse. Nach einem erneuten Versuch gibt es ein weiteres Artefakt `scaffold-result-<Stage-Versuch>-<Job-Versuch>`; es gilt das jüngste `generatedAt`. `permit` ist `granted`, `manual` oder `null`, `handOver` `done`, `partial`, `skipped` oder `null` (nicht versucht).
+- **`operationId`** ist eine ULID, mit der ein Programm den von ihm gestarteten Lauf wiederfindet. Auf das Scaffold hat sie keinen Einfluss.
+
 ### Umstieg von v0.19.0
 
 - **PAT-Modus entfällt.** `azureDevOpsAuth: pat` bricht mit einem Hinweis ab; der Standard ist jetzt `jobToken`. Ein PAT im Scaffold war für jede Person lesbar, die die Pipeline ändern kann. `Initialize-SeedTenant.ps1` ohne `-CentralScaffold` legt kein `seed-scaffold` mehr an. Wer bisher `seed-scaffold` mit PAT im eigenen Projekt nutzt, richtet das zentrale Scaffold ein (das eigene Projekt kann Zielprojekt sein) und löscht die geheime Variable `SeedScaffoldPat`.
@@ -978,7 +1089,7 @@ resources:
     - repository: seed                    # Name fest: das Template checkt das Repo aus
       type: github
       name: blackforestsentinel/seed-pipelines
-      ref: refs/tags/v0.25.0
+      ref: refs/tags/v0.26.0
       endpoint: github-blackforestsentinel
 
 extends:
@@ -1087,6 +1198,8 @@ Neue Projekte bekommen die Versionen, die hier als Standard stehen. Vor jedem Ta
 - die Beispiele in dieser README.
 
 Danach in jedem bestehenden `seed-scaffold`-Repo `ref` und `pipelinesVersion` in `azure-pipelines.yml` nachziehen und in seed-template den `ref` in `azure-pipelines.yml`. Für `seed-tenant` erst `Initialize-SeedIntune.ps1` mit dem neuen Tag ausführen, dann `ref` per Pull Request anheben (siehe Intune).
+
+Ein [gehärtetes Scaffold](#gehärtetes-scaffold) hat keinen `ref`: dort `vendor.py update --ref <tag>` ausführen, den Tag in der Regeldatei freigeben und `pipelinesVersion` anheben, alles in einem Pull Request.
 
 Die Prüfung „Required template“ an den Deployment-Service-Connections kennt nur die Tags, die sie nennt. Vor dem Merge jedes Pull Requests, der ein Projekt oder `seed-scaffold` auf den neuen Tag hebt, den Tag dort ergänzen: `Initialize-SeedTenant.ps1` mit der neuen `-SeedPipelinesVersion` (mit `-CentralScaffold` auch an `sc-seed-scaffold`) bzw. `Initialize-SeedProject.ps1` mit `-RequiredTemplateRefs <alt>,<neu>` (siehe [Versionswechsel mit Required template](#tenant-onboarding)). Sonst scheitert der erste Lauf auf `main` an der Prüfung. Alte Tags danach mit `-RequiredTemplateRefs <neu>` entfernen. An `sc-seed-scaffold` nennt die Prüfung nach dem Lauf den neuen Tag und die Tags, die `seed-scaffold` auf `main` noch einbindet, nicht mehr genutzte entfernt er; nach dem Merge in `seed-scaffold` das Onboarding deshalb noch einmal ausführen, dann steht dort nur der neue Tag.
 

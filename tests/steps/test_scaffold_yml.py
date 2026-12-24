@@ -7,6 +7,7 @@ Umgebung, kein PAT-Modus mehr, und die Terraform-Werte aus der Umgebung (steps/s
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -86,7 +87,7 @@ class OrderTests(unittest.TestCase):
         self.assertNotIn("SeedScaffoldPat", SCAFFOLD)
 
     def test_versionen(self):
-        for name, version in (("terraformModuleVersion", "v0.22.0"), ("pipelinesVersion", "v0.25.0"), ("templateRef", "v0.23.0")):
+        for name, version in (("terraformModuleVersion", "v0.22.0"), ("pipelinesVersion", "v0.26.0"), ("templateRef", "v0.23.0")):
             with self.subTest(name=name):
                 self.assertIn(f"  - name: {name}\n    type: string\n    default: {version}\n", SCAFFOLD)
 
@@ -97,7 +98,7 @@ class InputTests(unittest.TestCase):
 
     INPUTS = ("parameters.name", "parameters.adoProject", "parameters.repository", "parameters.approvers",
               "parameters.environments", "parameters.environmentTargets", "parameters.templateRef",
-              "parameters.templateUrl")
+              "parameters.templateUrl", "parameters.operationId", "parameters.policyPath", "parameters.minReviewers")
 
     def scripts(self, node):
         if isinstance(node, dict):
@@ -254,6 +255,63 @@ class MembershipStateTests(unittest.TestCase):
 
     def test_neues_projekt_behaelt_die_mitgliedschaft(self):
         self.assertEqual(self.run_snippet(["erika@example.org"], [MEMBERSHIP]), [])
+
+
+class HardeningTests(unittest.TestCase):
+    """Parameter für ein gehärtetes Scaffold; ohne sie bleibt alles beim Alten."""
+
+    def test_standardwerte_aendern_nichts(self):
+        for name, default in (("scriptSource", "seed"), ("policyPath", "''"), ("handOver", "false"), ("permitRepository", "false"),
+                              ("resultArtifact", "false"), ("operationId", "''")):
+            with self.subTest(name=name):
+                self.assertRegex(SCAFFOLD, rf"- name: {name}\n    type: \w+\n    default: {default}\n")
+        for step, condition in (("Regeln prüfen", "if ne(parameters.policyPath, '')"),
+                                ("Abgegebenes Projekt erkennen", "if parameters.handOver"),
+                                ("Rechte im Zielprojekt abgeben", "if parameters.handOver"),
+                                ("Repo für den nächsten Lauf freigeben", "if and(parameters.permitRepository"),
+                                ("Ergebnis zusammenfassen", "if parameters.resultArtifact")):
+            with self.subTest(step=step):
+                self.assertGreater(SCAFFOLD.rfind(condition, 0, position(f"displayName: {step}")), 0)
+
+    def test_skripte_nur_ueber_seed_root(self):
+        self.assertNotIn("$(Pipeline.Workspace)/seed/", SCAFFOLD)
+        self.assertEqual(SCAFFOLD.count("scripts/scaffold/scaffold.py\""), SCAFFOLD.count('"$(seedRoot)/scripts/scaffold/scaffold.py"'))
+        self.assertIn('"$(seedRoot)/onboarding/Initialize-SeedProject.ps1"', SCAFFOLD)
+
+    def test_mit_self_kein_checkout_der_ressource(self):
+        choice = position("${{ if eq(parameters.scriptSource, 'self') }}:\n              - checkout: self\n                path: self\n")
+        self.assertIn("- ${{ else }}:\n              - checkout: seed\n", SCAFFOLD[choice:choice + 400])
+        self.assertEqual(SCAFFOLD.count("checkout: seed\n"), 1)
+        # Auch die eingebundenen Schritte dürfen die Ressource nicht brauchen.
+        for name in re.findall(r"- template: (steps/[\w-]+\.yml)", SCAFFOLD):
+            with self.subTest(name=name):
+                self.assertNotIn("Workspace)/seed", (embedded.ROOT / "templates" / name).read_text(encoding="utf-8"))
+
+    def test_regeln_vor_jeder_aenderung(self):
+        policy = position("displayName: Regeln prüfen")
+        for later in ("displayName: Abgegebenes Projekt erkennen", "displayName: Zielprojekt, Person und Repo prüfen", " create-project ", " reserve "):
+            with self.subTest(later=later):
+                self.assertLess(policy, position(later))
+        self.assertLess(position("displayName: Abgegebenes Projekt erkennen"), position("displayName: Zielprojekt, Person und Repo prüfen"))
+
+    def test_abgabe_zuletzt_bei_new(self):
+        hand_over = position("displayName: Rechte im Zielprojekt abgeben")
+        self.assertLess(position("displayName: Pipeline berechtigen und ersten Lauf starten"), hand_over)
+        rest = SCAFFOLD[hand_over:position("# ---", hand_over)]
+        # Danach nur noch der Vermerk in der Registry, auch wenn etwas übrig blieb.
+        self.assertEqual(re.findall(r"displayName: (.+)", rest), ["Rechte im Zielprojekt abgeben", "Abgabe festhalten"])
+        self.assertIn("in(variables['seedHandOver'], 'done', 'partial')", rest)
+
+    @unittest.skipUnless(shutil.which("bash"), "ohne bash")
+    def test_vorgangskennung(self):
+        start = position("if [[ ! \"$SEED_OPERATION_ID\"")
+        script = SCAFFOLD[start:position("displayName: Vorgangskennung prüfen")]
+        for value, code in (("01JGABCDEFGHJKMNPQRSTVWXYZ", 0), ("01JGABCDEFGHJKMNPQRSTVWXY", 1), ("01JG$(id)", 1), ("01JGABCDEFGHJKMNPQRSTVWXYZ\nx", 1)):
+            with self.subTest(value=value):
+                result = subprocess.run(["bash", "-c", script], env={**os.environ, "SEED_OPERATION_ID": value}, capture_output=True, text=True)
+                self.assertEqual(result.returncode, code, result.stdout)
+                if code:
+                    self.assertNotIn(value, result.stdout)
 
 
 if __name__ == "__main__":

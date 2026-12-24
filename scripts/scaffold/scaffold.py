@@ -30,6 +30,20 @@
   run             berechtigt die neue Pipeline für ihre Service Connections (je Umgebung und
                   GitHub) und startet den ersten Lauf.
 
+Nur mit den zugehörigen Parametern von templates/scaffold.yml (README, Scaffold, Regeln, Ergebnis
+und Rechteabgabe):
+
+  policy          vergleicht die Eingaben mit der Regeldatei auf main des Scaffold-Repos und bricht
+                  bei lockereren Werten ab (policyPath).
+  permit          erteilt dieser Pipeline nach createProject die Freigabe (Permit) für das Repo des
+                  neuen Projekts; geht das nicht, nennt es den Klick (permitRepository).
+  state           liest aus der Registry, ob das Projekt schon abgegeben ist; setzt seedHandedOver
+                  für check (handOver).
+  hand-over       gibt nach new die Rechte des Scaffolds in einem Projekt ab, das es selbst angelegt
+                  hat (handOver); setzt seedHandOver.
+  mark            hält die Abgabe in der Registry fest (handOver).
+  result          schreibt scaffold-result.json, das Ergebnis des Laufs (resultArtifact).
+
 Anmeldung bei Azure DevOps mit einem Bearer-Token aus SEED_AZDO_TOKEN (sonst SYSTEM_ACCESSTOKEN):
 dem Job-Token (azureDevOpsAuth jobToken) oder einem Entra-Token der Scaffold-Identität
 (servicePrincipal). Organisation aus SYSTEM_COLLECTIONURI, zentrales Projekt aus
@@ -44,6 +58,7 @@ Argumente aus Umgebungsvariablen, nie als Text im Skript. Nur Standardbibliothek
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -87,6 +102,13 @@ WEB_APP_TEMPLATE = "templates/web-app.yml"
 BRANCH_CONTROL_CHECK = "fe1de3ee-a436-41b4-bb20-f6eb4cb879a7"
 BRANCH_CONTROL_DEFINITION = "86b05a0c-73e6-4f7d-b3cf-e38f3b39a75b"
 REQUIRED_TEMPLATE_CHECK = "4020e66e-b0f3-47e1-bc88-48f3cc59b5f3"
+PROJECT_ADMINISTRATORS = "Project Administrators"
+# Gruppe aus onboarding/Grant-SeedScaffoldAccess.ps1
+OPT_IN_GROUP = "Sentinel Seed Scaffold"
+# Rollen an Environments und Service Connections: Bereiche der Rollen-API
+ENVIRONMENT_ROLE = "distributedtask.environmentreferencerole"
+ENDPOINT_ROLE = "distributedtask.serviceendpointrole"
+ENDPOINT_COLLECTION_ROLE = "distributedtask.collection.serviceendpointrole"
 
 # Azure
 GRAPH_APP_ID = "00000003-0000-0000-c000-000000000000"
@@ -221,6 +243,13 @@ def descriptor(value: object) -> str:
     return str(value).lower()
 
 
+def handed_over_message(project: str, since: str) -> str:
+    return (f"Das Projekt {clean(project)} ist eingerichtet und seit {clean(since)} abgegeben: Das zentrale Scaffold hat "
+            "dort keine Rechte mehr, dieser Lauf hat nichts geändert. Änderungen macht jetzt ein Projektadmin im Projekt "
+            "selbst. Soll das Scaffold dort noch einmal arbeiten, schaltet ein Projektadmin es vorher wieder frei "
+            "(README, Opt-in).")
+
+
 def opt_in_hint(project: str) -> str:
     return (f"Ein Projektadmin von {clean(project)} nimmt die Build-Service-Identität des zentralen Projekts "
             "einmal in Project Administrators auf (Project settings, Permissions; README, Opt-in) oder führt "
@@ -289,6 +318,8 @@ class CheckOptions:
     auth: str = "jobToken"
     environments: list[str] = field(default_factory=list)
     targets: dict[str, str] = field(default_factory=dict)
+    # Zeitpunkt der Abgabe laut Registry (state, nur mit handOver); leer: nicht abgegeben
+    handed_over: str = ""
 
 
 def input_problems(options: CheckOptions) -> list[str]:
@@ -426,11 +457,35 @@ def environment_connection_problems(ado: AzureDevOps, target_id: str, name: str,
     return problems
 
 
+def has_scaffold_access(ado: AzureDevOps, project: dict) -> bool:
+    """Ist das Scaffold im Projekt Projektadministrator oder in der Gruppe aus dem Opt-in-Skript?"""
+    own = own_identity(ado)
+    return any(is_direct_member(ado, own["subject"], group["descriptor"])
+               for group in project_groups(ado, project)
+               if group_name(group) in (PROJECT_ADMINISTRATORS.lower(), OPT_IN_GROUP.lower()))
+
+
+def check_not_handed_over(ado: AzureDevOps, options: CheckOptions) -> None:
+    """Ein abgegebenes Projekt sieht das Scaffold meist gar nicht mehr. Ohne diese Prüfung meldete
+    createProject es als neu, und die übrigen Modi scheiterten erst mitten in der Arbeit."""
+    if not options.handed_over:
+        return
+    project = ado.request("GET", f"{ado.org}/_apis/projects/{q(options.ado_project)}?{API}", missing_ok=True)
+    try:
+        access = bool(project) and has_scaffold_access(ado, project)
+    except ScaffoldError:
+        access = False
+    if not access:
+        fail(handed_over_message(options.ado_project, options.handed_over))
+    log(f"Projekt {project['name']} war abgegeben und ist wieder freigeschaltet.")
+
+
 def run_check(ado: AzureDevOps, options: CheckOptions, central_id: str) -> int:
     check_auth(options.auth)
     problems = input_problems(options)
     if problems:
         fail(*problems)
+    check_not_handed_over(ado, options)
     if options.mode == "createProject":
         if options.allowed_projects and not re.fullmatch(options.allowed_projects, options.ado_project):
             fail(f"Projekt {clean(options.ado_project)} ist für das zentrale Scaffold nicht vorgesehen (allowedProjects).")
@@ -505,11 +560,19 @@ class CreateProjectOptions:
     timeout: int = 300
 
 
-def graph_group(ado: AzureDevOps, project: dict, group: str) -> dict:
+def project_groups(ado: AzureDevOps, project: dict) -> list[dict]:
     scope = ado.request("GET", f"{ado.vssps}/_apis/graph/descriptors/{project['id']}?{API_PREVIEW}")["value"]
-    groups = ado.request("GET", f"{ado.vssps}/_apis/graph/groups?scopeDescriptor={q(scope)}&{API_PREVIEW}") or {}
+    return (ado.request("GET", f"{ado.vssps}/_apis/graph/groups?scopeDescriptor={q(scope)}&{API_PREVIEW}") or {}).get("value") or []
+
+
+def group_name(group: dict) -> str:
+    """Name ohne das Projekt davor, klein: "[Projekt]\\Contributors" wird "contributors"."""
+    return str(group.get("principalName", "")).rsplit("\\", 1)[-1].lower()
+
+
+def graph_group(ado: AzureDevOps, project: dict, group: str) -> dict:
     wanted = f"[{project['name']}]\\{group}".lower()
-    match = next((g for g in groups.get("value") or [] if str(g.get("principalName", "")).lower() == wanted), None)
+    match = next((g for g in project_groups(ado, project) if str(g.get("principalName", "")).lower() == wanted), None)
     if not match:
         fail(f"Gruppe [{clean(project['name'])}]\\{group} nicht gefunden.")
     return match
@@ -562,6 +625,7 @@ def run_create_project(ado: AzureDevOps, options: CreateProjectOptions,
     problems = name_problems(options.name)
     if problems:
         fail(*problems)
+    set_variable("seedProjectCreated", "false")
     project = ado.request("GET", f"{ado.org}/_apis/projects/{q(options.project)}?{API}", missing_ok=True)
     if project:
         # Nur prüfen: Mitglied ist die Person schon (check); ein fremdes Projekt fasst das Scaffold nicht an.
@@ -570,6 +634,8 @@ def run_create_project(ado: AzureDevOps, options: CreateProjectOptions,
         log(f"Projekt {options.project} würde angelegt (dryRun).")
         return 0
     else:
+        log("Azure DevOps kennt ein Projekt mit diesem Namen auch dann, wenn das Scaffold es nicht (mehr) sehen darf, etwa "
+            "nach der Abgabe; das Anlegen scheitert dann, ohne etwas zu ändern.")
         operation = ado.request("POST", f"{ado.org}/_apis/projects?{API}", {
             "name": options.project,
             "description": f"Sentinel Seed: {options.name}, angelegt von seed-scaffold",
@@ -582,6 +648,8 @@ def run_create_project(ado: AzureDevOps, options: CreateProjectOptions,
         wait_for_operation(ado, operation, options.timeout, sleep)
         project = ado.request("GET", f"{ado.org}/_apis/projects/{q(options.project)}?{API}")
         log(f"Projekt {project['name']} angelegt; das Scaffold ist dort Projektadministrator.")
+        # Für reserve: Nur Projekte mit diesem Vermerk in der Registry gibt hand-over später ab.
+        set_variable("seedProjectCreated", "true")
         try:
             add_member(ado, project, options.requester_id, "Contributors")
         except ScaffoldError:
@@ -647,6 +715,8 @@ def run_first_run(ado: AzureDevOps, target_id: str, pipeline_id: str, authorize:
     if start:
         run = ado.request("POST", f"{ado.org}/{target_id}/_apis/pipelines/{pipeline_id}/runs?{API}", {})
         log(f"Erster Lauf: {run['_links']['web']['href']}")
+        set_variable("seedFirstRunId", str(run.get("id", "")))
+        set_variable("seedFirstRunUrl", run["_links"]["web"]["href"])
     return 0
 
 
@@ -1014,6 +1084,8 @@ class ReserveOptions:
     dry_run: bool
     # environmentTargets: Umgebung -> Subscription-ID; leer: alle in der Subscription des Scaffolds
     targets: dict[str, str] = field(default_factory=dict)
+    # true: create-project hat das Azure-DevOps-Projekt in diesem Lauf angelegt
+    created: bool = False
 
 
 class Storage:
@@ -1046,6 +1118,16 @@ class Storage:
         if result.returncode:
             fail(f"State-Container nicht lesbar: {clean(result.stderr.strip())}")
         return bool(result.stdout.strip())
+
+    def replace(self, blob: str, content: str) -> None:
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "blob.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            result = self._az("upload", "--name", blob, "--file", path, "--overwrite", "true",
+                              "--content-type", "application/json", "--no-progress", "-o", "none")
+        if result.returncode:
+            fail(f"{blob} nicht schreibbar: {clean(result.stderr.strip())}")
 
     def create(self, blob: str, content: str) -> bool:
         """Legt den Blob nur an, wenn es ihn nicht gibt; False, wenn ihn jemand gleichzeitig angelegt hat."""
@@ -1086,6 +1168,10 @@ def environments_by_subscription(environments: list[str], targets: dict[str, str
     return groups
 
 
+def utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
 def registry_owner(entry: str) -> dict:
     try:
         data = json.loads(entry)
@@ -1101,12 +1187,19 @@ def run_reserve(options: ReserveOptions, runner: Runner = az_runner) -> int:
         fail(*problems)
     storage = Storage(runner, options.account, options.container)
     blob = f"{REGISTRY_PREFIX}{options.name}.json"
+    # Immer setzen: Ein beim Start mitgegebener Wert darf nicht stehen bleiben (hand-over).
+    created = options.created and options.mode == "createProject"
+    set_variable("seedProjectCreated", "true" if created else "false")
 
     def accept_existing(entry: str) -> int:
         owner = registry_owner(entry)
         if owner.get("projectId") != options.project_id:
             fail(f"Der Name {options.name} gehört schon zum Azure-DevOps-Projekt {clean(owner.get('adoProject', '?'))}.")
         log(f"Name {options.name} ist schon für {options.project_name} eingetragen.")
+        # Nach einer Abgabe hat ein Projektadmin das Scaffold bewusst wieder freigeschaltet; die
+        # Freischaltung nimmt er auch selbst zurück, hand-over fasst das Projekt nicht noch einmal an.
+        if owner.get("createdByScaffold") is True and not owner.get("handedOver"):
+            set_variable("seedProjectCreated", "true")
         return 0
 
     existing = storage.read(blob)
@@ -1137,7 +1230,8 @@ def run_reserve(options: ReserveOptions, runner: Runner = az_runner) -> int:
         "mode": options.mode,
         "requestedBy": options.requested_by,
         "buildId": options.build_id,
-        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "created": utc_now(),
+        **({"createdByScaffold": True} if created else {}),
     }, indent=2)
     if not storage.create(blob, entry):
         return accept_existing(storage.read(blob) or "")
@@ -1485,6 +1579,490 @@ def run_federate(options: FederateOptions, runner: Runner = az_runner) -> int:
     return 0
 
 
+# --- policy ------------------------------------------------------------------------------------
+
+POLICY_SCHEMA = 1
+POLICY_VERSIONS = ("seed-pipelines", "seed-template", "seed-terraform")
+POLICY_RULES = {"approvals": {"required": int, "requesterCanApprove": bool},
+                "pullRequests": {"minReviewers": int, "creatorVoteCounts": bool}}
+# Das Modul ado-project und Initialize-SeedProject.ps1 setzen an einem Environment genau eine Freigabe.
+MAX_APPROVALS = 1
+
+
+@dataclass
+class PolicyOptions:
+    path: str
+    repository_id: str
+    ado_project: str
+    approvers: list[str]
+    approver_groups: list[str]
+    requester_can_approve: bool
+    min_reviewers: int
+    # Repo -> Tag, den dieser Lauf verwendet
+    versions: dict[str, str]
+
+
+def rules_problems(rules: object, where: str, complete: bool) -> list[str]:
+    """Form von rules. Unbekannte Schlüssel sind Fehler: Eine Regel, die dieses Scaffold nicht kennt,
+    darf es nicht stillschweigend übergehen."""
+    if not isinstance(rules, dict):
+        return [f"{where}: ein Objekt erwartet."]
+    problems = [f"{where}.{clean(key)}: unbekannt." for key in rules if key not in POLICY_RULES]
+    for group, fields in POLICY_RULES.items():
+        values = rules.get(group)
+        if values is None and not complete:
+            continue
+        if not isinstance(values, dict):
+            problems.append(f"{where}.{group}: ein Objekt erwartet.")
+            continue
+        problems += [f"{where}.{group}.{clean(key)}: unbekannt." for key in values if key not in fields]
+        for key, kind in fields.items():
+            value = values.get(key)
+            if value is None and key not in values and not complete:
+                continue
+            # bool ist in Python auch int; type() trennt beides.
+            if type(value) is not kind or (kind is int and value < 0):
+                problems.append(f"{where}.{group}.{key}: {'true oder false' if kind is bool else 'eine ganze Zahl ab 0'} erwartet.")
+    return problems
+
+
+def policy_problems(policy: object) -> list[str]:
+    """Form der Regeldatei (README, Regeldatei)."""
+    if not isinstance(policy, dict):
+        return ["ein JSON-Objekt erwartet."]
+    if type(policy.get("schema")) is not int or policy["schema"] != POLICY_SCHEMA:
+        return [f"schema: {POLICY_SCHEMA} erwartet."]
+    problems = rules_problems(policy.get("rules"), "rules", complete=True)
+    versions = policy.get("versions")
+    if not isinstance(versions, dict):
+        problems.append("versions: ein Objekt erwartet.")
+    else:
+        for repository in POLICY_VERSIONS:
+            entry = versions.get(repository)
+            if not isinstance(entry, dict) or not TEMPLATE_REF_PATTERN.fullmatch(str(entry.get("default", ""))):
+                problems.append(f"versions.{repository}.default: ein Release-Tag erwartet, etwa v0.26.0.")
+                continue
+            if not isinstance(entry.get("allowed", []), list):
+                problems.append(f"versions.{repository}.allowed: eine Liste von Tags erwartet.")
+            expiring = entry.get("expiring", {})
+            if not isinstance(expiring, dict) or not all(parse_date(day) for day in expiring.values()):
+                problems.append(f"versions.{repository}.expiring: Tags mit letztem Tag als JJJJ-MM-TT erwartet.")
+    projects = policy.get("projects", {})
+    if not isinstance(projects, dict):
+        problems.append("projects: ein Objekt erwartet.")
+    else:
+        for name, entry in projects.items():
+            where = f"projects.{clean(name)}"
+            if not isinstance(entry, dict) or set(entry) - {"rules"}:
+                problems.append(f"{where}: ein Objekt mit rules erwartet.")
+            else:
+                problems += rules_problems(entry.get("rules", {}), f"{where}.rules", complete=False)
+    return problems
+
+
+def parse_date(value: object) -> "datetime.date | None":
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return None
+    try:
+        return datetime.date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def effective_rules(policy: dict, project: str) -> dict:
+    """rules, darüber die Angaben des Projekts unter projects (Name ohne Groß- und Kleinschreibung)."""
+    own = next((entry.get("rules", {}) for name, entry in policy.get("projects", {}).items() if name.lower() == project.lower()), {})
+    return {group: {**policy["rules"][group], **(own.get(group) or {})} for group in POLICY_RULES}
+
+
+def violations(policy: dict, options: PolicyOptions, today: "datetime.date") -> list[str]:
+    """Wo dieser Lauf lockerer wäre als die Regeldatei. Strenger darf er immer sein."""
+    rules = effective_rules(policy, options.ado_project)
+    approvals, reviews = rules["approvals"], rules["pullRequests"]
+    found = []
+    if approvals["required"] > MAX_APPROVALS:
+        found.append(f"approvals.required ist {approvals['required']}: Das Scaffold richtet je Umgebung höchstens "
+                     f"{MAX_APPROVALS} Freigabe ein. Das Projekt von Hand einrichten oder für dieses Projekt eine Ausnahme "
+                     "unter projects eintragen.")
+    elif approvals["required"] and not any(a.strip() for a in options.approvers + options.approver_groups):
+        found.append("approvers: Die Regeln verlangen eine Freigabe für Infrastruktur-Änderungen; ohne approvers gäbe es keine.")
+    if options.requester_can_approve and not approvals["requesterCanApprove"]:
+        found.append("requesterCanApprove: Die Regeln verlangen false (niemand gibt den eigenen Lauf frei).")
+    # creatorVoteCounts braucht keinen Vergleich: Das Scaffold zählt die eigene Stimme nie.
+    if options.min_reviewers < reviews["minReviewers"]:
+        found.append(f"minReviewers: Die Regeln verlangen mindestens {reviews['minReviewers']}, der Lauf hat {options.min_reviewers}.")
+    for repository in POLICY_VERSIONS:
+        entry, version = policy["versions"][repository], options.versions.get(repository, "")
+        last_day = parse_date(entry.get("expiring", {}).get(version))
+        if version == entry["default"] or version in entry.get("allowed", []) or (last_day and today <= last_day):
+            continue
+        ended = f" (abgelaufen am {last_day.isoformat()})" if last_day else ""
+        found.append(f"{repository} {clean(version) or '(leer)'} ist nicht freigegeben{ended}; Standard ist {entry['default']}.")
+    return found
+
+
+def run_policy(ado: AzureDevOps, central_id: str, options: PolicyOptions, today: "datetime.date | None" = None) -> int:
+    """Liest die Regeldatei vom aktuellen main, nicht aus dem Checkout: Auch ein Lauf auf einem
+    älteren Commit misst sich an den geltenden Regeln. Ohne lesbare Datei bricht der Lauf ab."""
+    if not GUID_PATTERN.fullmatch(options.repository_id):
+        fail("Repo des Scaffolds unbekannt (Build.Repository.ID): Die Regeldatei liegt nur in Azure Repos.")
+    path = "/" + options.path.lstrip("/")
+    item = ado.request("GET", f"{repositories_api(ado, central_id)}/{options.repository_id}/items?path={q(path)}&includeContent=true"
+                              f"&$format=json&versionDescriptor.version=main&versionDescriptor.versionType=branch&{API}", missing_ok=True)
+    if not item or not isinstance(item.get("content"), str):
+        fail(f"Regeldatei {clean(path)} auf main des Scaffold-Repos nicht lesbar. Ohne sie legt das Scaffold nichts an.")
+    try:
+        policy = json.loads(item["content"].removeprefix("\ufeff"))
+    except ValueError as error:
+        fail(f"Regeldatei {clean(path)} ist kein gültiges JSON: {clean(error)}")
+    problems = policy_problems(policy)
+    if problems:
+        fail(*[f"Regeldatei {clean(path)}: {problem}" for problem in problems])
+    found = violations(policy, options, today or datetime.datetime.now(datetime.timezone.utc).date())
+    if found:
+        fail(*[f"Lockerer als die Regeln: {message}" for message in found])
+    commit = clean(item.get("commitId", ""))
+    log(f"Regeln aus {clean(path)} auf main ({commit[:8] or '?'}): eingehalten.")
+    set_variable("seedPolicyCommit", commit)
+    return 0
+
+
+# --- permit ------------------------------------------------------------------------------------
+
+def run_permit(ado: AzureDevOps, central_id: str, project_id: str, repository: str, pipeline_id: str) -> int:
+    """Gibt dieser Pipeline das Repo des neuen Projekts frei, damit der Lauf mit mode new nicht auf den
+    Klick View, Permit wartet. Scheitert nie: Dann bleibt es bei dem Klick (jobToken sieht ein leeres
+    Repo unter "Protect access to repositories" unter Umständen nicht)."""
+    if not pipeline_id.isdigit():
+        fail(f"Pipeline-ID fehlt oder ist ungültig: {clean(pipeline_id)}")
+
+    def manual(reason: str) -> int:
+        log(f"Freigabe des Repos {clean(repository)} nicht erteilt ({reason}). Der nächste Lauf wartet einmal auf den Klick "
+            "View, Permit.")
+        set_variable("seedPermit", "manual")
+        return 0
+
+    repo = ado.request("GET", f"{repositories_api(ado, project_id)}/{q(repository)}?{API}", missing_ok=True)
+    if not repo:
+        return manual("Repo für das Scaffold noch nicht sichtbar")
+    url = f"{ado.org}/{central_id}/_apis/pipelines/pipelinePermissions/repository/{project_id}.{repo['id']}?{API_PREVIEW}"
+    if ado.request("PATCH", url, {"pipelines": [{"id": int(pipeline_id), "authorized": True}]}, missing_ok=True) is None:
+        return manual("Azure DevOps lehnt sie für das Scaffold ab")
+    state = ado.request("GET", url, missing_ok=True) or {}
+    if not any(str(p.get("id")) == pipeline_id and p.get("authorized") for p in state.get("pipelines") or []):
+        return manual("nach dem Erteilen nicht zu sehen")
+    log(f"Repo {clean(repository)} für diese Pipeline freigegeben; der Lauf mit mode new braucht keinen Klick auf Permit.")
+    set_variable("seedPermit", "granted")
+    return 0
+
+
+# --- hand-over ---------------------------------------------------------------------------------
+
+# Namespaces, in denen das Scaffold durch Anlegen von Projekt, Repo, Pipeline, Environments und
+# Service Connections eigene Einträge bekommt, mit dem Token des Projekts.
+CORE_ACLS = (
+    ("52d39943-cb85-4d7f-8fa8-c6baac873819", "Projekt", "$PROJECT:vstfs:///Classification/TeamProject/{project}"),
+    ("2e9eb7ed-3c0a-47d4-87c1-0ffdd275fd87", "Git", "repoV2/{project}"),
+    ("33344d9c-fc72-4d6f-aba5-fa317101a7e9", "Pipelines", "{project}"),
+    ("5a27515b-ccd7-42c9-84f1-54c998f03866", "Gruppen und Teams", "{project}"),
+    ("83d4c2e6-e57d-4d6e-892b-b87222b7ad20", "Environments", "Environments/{project}"),
+    ("49b48001-ca20-4adc-8111-5b60c903a50c", "Service Connections", "endpoints/{project}"),
+)
+OTHER_ACLS = (
+    ("b7e84409-6553-448a-bbb2-af228e07cbeb", "Library", "Library/{project}"),
+    ("101eae8c-1709-47f9-b228-0e476c35b3ba", "Agent-Queues", "AgentQueues/{project}"),
+    ("f6a4de49-dbe2-4704-86dc-f8ec1a294436", "Task Groups", "{project}"),
+    ("bb50f182-8e5e-40b8-bc21-e8752a1e7ae2", "Tags", "/{project}"),
+)
+ENVIRONMENT_NAMESPACE = CORE_ACLS[4][0]
+ENDPOINT_NAMESPACE = CORE_ACLS[5][0]
+AREA_NAMESPACE = "83e28ad4-2d72-4ceb-97b0-c7726d5502c3"
+ITERATION_NAMESPACE = "bf7bfa03-b2b7-47db-8113-fa2e002cc5b1"
+
+
+def own_identity(ado: AzureDevOps) -> dict:
+    """Die Identität hinter dem Token: id (Rollen), subject (Mitgliedschaften), descriptor (ACLs)."""
+    own_id = (ado.request("GET", f"{ado.org}/_apis/connectionData?{API_PREVIEW}") or {}).get("authenticatedUser", {}).get("id")
+    found = (ado.request("GET", f"{ado.vssps}/_apis/identities?identityIds={q(own_id)}&{API}") or {}).get("value") if own_id else None
+    identity = (found or [None])[0] or {}
+    value = identity.get("descriptor")
+    text = f"{value.get('identityType')};{value.get('identifier')}" if isinstance(value, dict) else value
+    if not own_id or not text or not identity.get("subjectDescriptor"):
+        fail("Eigene Identität nicht lesbar (connectionData, identities).")
+    return {"id": own_id, "subject": identity["subjectDescriptor"], "descriptor": text}
+
+
+def is_direct_member(ado: AzureDevOps, subject: str, container: str) -> bool:
+    return ado.request("GET", f"{ado.vssps}/_apis/graph/memberships/{q(subject)}/{q(container)}?{API_PREVIEW}",
+                       missing_ok=True) is not None
+
+
+def group_members(ado: AzureDevOps, container: str) -> list[str]:
+    data = ado.request("GET", f"{ado.vssps}/_apis/graph/memberships/{q(container)}?direction=Down&{API_PREVIEW}") or {}
+    return [m["memberDescriptor"] for m in data.get("value") or [] if m.get("memberDescriptor")]
+
+
+def role_url(ado: AzureDevOps, scope: str, resource: str) -> str:
+    return f"{ado.org}/_apis/securityroles/scopes/{scope}/roleassignments/resources/{resource}?{API_PREVIEW}"
+
+
+def assigned_roles(ado: AzureDevOps, scope: str, resource: str) -> dict[str, str]:
+    """Identität -> Rolle, nur direkt vergebene (ohne geerbte)."""
+    data = ado.request("GET", role_url(ado, scope, resource)) or {}
+    return {str((a.get("identity") or {}).get("id", "")).lower(): (a.get("role") or {}).get("name", "")
+            for a in data.get("value") or [] if a.get("access") != "inherited"}
+
+
+def classification_tokens(ado: AzureDevOps, project_id: str) -> list[tuple[str, str, str]]:
+    data = ado.request("GET", f"{ado.org}/{project_id}/_apis/wit/classificationnodes?$depth=0&{API}", missing_ok=True) or {}
+    namespaces = {"area": (AREA_NAMESPACE, "Bereiche"), "iteration": (ITERATION_NAMESPACE, "Iterationen")}
+    return [(*namespaces[n["structureType"]], f"vstfs:///Classification/Node/{n['identifier']}")
+            for n in data.get("value") or [] if n.get("structureType") in namespaces and n.get("identifier")]
+
+
+def own_entries(ado: AzureDevOps, identity: dict, namespace: str, token: str) -> list[str] | None:
+    """Tokens unter token mit einem eigenen Eintrag; None: nicht lesbar. Zu einer angefragten
+    Identität ohne Eintrag liefert Azure DevOps allow 0 und deny 0."""
+    data = ado.request("GET", f"{ado.org}/_apis/accesscontrollists/{namespace}?token={q(token)}&descriptors={q(identity['descriptor'])}"
+                              f"&recurse=true&{API}", missing_ok=True)
+    if data is None:
+        return None
+    return [acl["token"] for acl in data.get("value") or []
+            if any(str(name).lower() == identity["descriptor"].lower() and (ace.get("allow") or ace.get("deny"))
+                   for name, ace in (acl.get("acesDictionary") or {}).items())]
+
+
+def own_groups(ado: AzureDevOps, identity: dict, groups: list[dict]) -> list[dict]:
+    data = ado.request("GET", f"{ado.vssps}/_apis/graph/memberships/{q(identity['subject'])}?direction=Up&{API_PREVIEW}",
+                       missing_ok=True) or {}
+    mine = {m.get("containerDescriptor") for m in data.get("value") or []}
+    return [g for g in groups if g.get("descriptor") in mine]
+
+
+def ensure_other_administrator(ado: AzureDevOps, identity: dict, administrators: str, requester: str,
+                               sleep: Callable[[float], None]) -> bool:
+    """Vor jeder Abgabe muss ein anderer Projektadministrator da sein, sonst bliebe das Projekt ohne.
+    Gibt es schon einen (projectAdministrators), bleibt es dabei; sonst wird es die startende Person.
+    Liefert, ob sie Projektadministrator ist."""
+    others = [m for m in group_members(ado, administrators) if m != identity["subject"]]
+    if others:
+        return requester in others
+    if requester == identity["subject"]:
+        fail("Die Rechte gibt das Scaffold nicht ab: Den Lauf hat keine Person gestartet, und das Projekt hätte dann "
+             "keinen Projektadministrator. projectAdministrators setzen.")
+    ado.request("PUT", f"{ado.vssps}/_apis/graph/memberships/{q(requester)}/{q(administrators)}?{API_PREVIEW}")
+    for attempt in range(1, 7):
+        if requester in group_members(ado, administrators):
+            log("Startende Person ist jetzt Projektadministrator.")
+            return True
+        if attempt < 6:
+            sleep(5)
+    fail("Die startende Person ist nach dem Aufnehmen nicht als Projektadministrator zu sehen. Das Scaffold behält seine "
+         "Rechte; den Lauf wiederholen.")
+
+
+def run_hand_over(ado: AzureDevOps, central_id: str, project_id: str, requester_id: str, created: bool,
+                  sleep: Callable[[float], None] = time.sleep) -> int:
+    """Gibt die Rechte des Scaffolds im Projekt ab. Reihenfolge:
+      1  ein anderer Projektadministrator (geprüft)
+      2  Administrator an jedem Environment des Scaffolds an die Gruppe Project Administrators
+      3  eigene Rollen an Environments und Service Connections
+      4  eigene Mitgliedschaften außer Project Administrators (Team)
+      5  eigene Einträge in den Zugriffslisten (Pipeline, Repo, Team, Bereiche)
+      6  startende Person aus Contributors, wenn sie Projektadministrator ist: Die Verbote dort
+         (etwa Edit policies am Repo) gälten sonst auch für sie
+      7  nachsehen, was geblieben ist
+      8  die eigene Mitgliedschaft in Project Administrators
+    Scheitern 1 oder 2, ist noch nichts abgegeben, und der Lauf lässt sich wiederholen. Danach geht es
+    auch nach einem Fehler weiter bis 8: Der Rest ist dann kleiner und steht in der Meldung."""
+    if not created or project_id == central_id:
+        warn("Die Rechte des Scaffolds in diesem Projekt bleiben: Laut Registry hat es das Projekt nicht selbst angelegt, oder "
+             "ein Projektadmin hat es nach der Abgabe wieder freigeschaltet. Zurücknehmen kann sie ein Projektadmin (README, Opt-in).")
+        set_variable("seedHandOver", "skipped")
+        return 0
+    identity = own_identity(ado)
+    project = ado.request("GET", f"{ado.org}/_apis/projects/{q(project_id)}?{API}")
+    groups = project_groups(ado, project)
+    by_name = {group_name(g): g["descriptor"] for g in groups}
+    administrators = by_name.get(PROJECT_ADMINISTRATORS.lower())
+    if not administrators:
+        fail(f"Gruppe [{clean(project['name'])}]\\{PROJECT_ADMINISTRATORS} nicht gefunden; das Scaffold behält seine Rechte.")
+    requester = ado.request("GET", f"{ado.vssps}/_apis/graph/descriptors/{q(requester_id)}?{API_PREVIEW}")["value"]
+
+    # 1
+    requester_is_admin = ensure_other_administrator(ado, identity, administrators, requester, sleep)
+
+    # 2
+    own_id = identity["id"].lower()
+    group_id = ado.request("GET", f"{ado.vssps}/_apis/graph/storagekeys/{q(administrators)}?{API_PREVIEW}")["value"]
+    environments = (ado.request("GET", f"{ado.org}/{project_id}/_apis/distributedtask/environments?$top=1000&{API_PREVIEW}")
+                    or {}).get("value") or []
+    roles = []
+    for environment in environments:
+        resource = f"{project_id}_{environment['id']}"
+        if own_id not in assigned_roles(ado, ENVIRONMENT_ROLE, resource):
+            continue
+        ado.request("PUT", role_url(ado, ENVIRONMENT_ROLE, resource), [{"roleName": "Administrator", "userId": group_id}])
+        if assigned_roles(ado, ENVIRONMENT_ROLE, resource).get(group_id.lower()) != "Administrator":
+            fail(f"Environment {clean(environment.get('name'))}: {PROJECT_ADMINISTRATORS} ist dort nach dem Vergeben nicht "
+                 "Administrator. Das Scaffold behält seine Rechte; den Lauf wiederholen.")
+        log(f"Environment {clean(environment.get('name'))}: Administrator ist jetzt {PROJECT_ADMINISTRATORS}.")
+        roles.append((ENVIRONMENT_ROLE, resource))
+
+    # Die geteilte GitHub-Service-Connection gehört dem zentralen Projekt: Dort (Collection) bleibt
+    # die Rolle, abgegeben wird nur die im Zielprojekt.
+    central = {e["id"] for e in (ado.request("GET", f"{ado.org}/{central_id}/_apis/serviceendpoint/endpoints?{API}") or {}).get("value") or []}
+    endpoints = [e["id"] for e in (ado.request("GET", f"{ado.org}/{project_id}/_apis/serviceendpoint/endpoints?{API}") or {}).get("value") or []]
+    own_endpoints = [e for e in endpoints if e not in central]
+    roles += [(ENDPOINT_ROLE, f"{project_id}_{e}") for e in endpoints]
+    roles += [(ENDPOINT_COLLECTION_ROLE, f"collection_{e}") for e in own_endpoints]
+    core = [(namespace, label, token.format(project=project_id)) for namespace, label, token in CORE_ACLS]
+    core += [(ENVIRONMENT_NAMESPACE, "Environments", f"Environments/{e['id']}") for e in environments]
+    core += [(ENDPOINT_NAMESPACE, "Service Connections", f"endpoints/Collection/{e}") for e in own_endpoints]
+    other = [(namespace, label, token.format(project=project_id)) for namespace, label, token in OTHER_ACLS]
+    other += classification_tokens(ado, project_id)
+
+    def step(action: Callable[[], object]) -> None:
+        # Ab hier zählt nur, was am Ende geblieben ist (7).
+        try:
+            action()
+        except ScaffoldError:
+            pass
+
+    # 3
+    set_variable("seedHandOver", "partial")
+    for scope, resource in roles:
+        step(lambda: ado.request("PATCH", role_url(ado, scope, resource), [identity["id"]], missing_ok=True))
+    # 4
+    member_of = []
+    step(lambda: member_of.extend(own_groups(ado, identity, groups)))
+    for group in member_of:
+        if group["descriptor"] != administrators:
+            step(lambda: ado.request("DELETE", f"{ado.vssps}/_apis/graph/memberships/{q(identity['subject'])}/{q(group['descriptor'])}"
+                                               f"?{API_PREVIEW}", missing_ok=True))
+    # 5
+    def remove_entries(namespace: str, token: str) -> None:
+        for entry in own_entries(ado, identity, namespace, token) or []:
+            ado.request("DELETE", f"{ado.org}/_apis/accesscontrolentries/{namespace}?token={q(entry)}"
+                                  f"&descriptors={q(identity['descriptor'])}&{API}", missing_ok=True)
+
+    for namespace, _, token in core + other:
+        step(lambda: remove_entries(namespace, token))
+    # 6
+    contributors = by_name.get("contributors")
+    if requester_is_admin and contributors:
+        step(lambda: ado.request("DELETE", f"{ado.vssps}/_apis/graph/memberships/{q(requester)}/{q(contributors)}?{API_PREVIEW}",
+                                 missing_ok=True))
+
+    # 7
+    left, unread = [], []
+
+    def look(namespace: str, label: str, token: str, required: bool) -> None:
+        entries = own_entries(ado, identity, namespace, token)
+        if entries is None:
+            (left if required else unread).append(f"{label} (nicht prüfbar)")
+        else:
+            left.extend(f"{label}: {clean(entry)}" for entry in entries)
+
+    def look_all() -> None:
+        for namespace, label, token in core:
+            look(namespace, label, token, True)
+        for namespace, label, token in other:
+            look(namespace, label, token, False)
+        left.extend(f"Mitglied von {clean(g.get('principalName'))}" for g in own_groups(ado, identity, groups)
+                    if g["descriptor"] != administrators)
+        if requester_is_admin and contributors and is_direct_member(ado, requester, contributors):
+            left.append("startende Person noch in Contributors")
+
+    try:
+        look_all()
+    except ScaffoldError:
+        left.append("Prüfung abgebrochen")
+
+    # 8
+    step(lambda: ado.request("DELETE", f"{ado.vssps}/_apis/graph/memberships/{q(identity['subject'])}/{q(administrators)}?{API_PREVIEW}",
+                             missing_ok=True))
+    # Ohne Rechte im Projekt antwortet Azure DevOps hier mit 401, 403 oder 404: nicht mehr Mitglied.
+    if is_direct_member(ado, identity["subject"], administrators):
+        left.append(f"Mitglied von {PROJECT_ADMINISTRATORS}")
+    if unread:
+        warn(f"Nicht prüfbar, dort vergibt das Scaffold selbst keine Rechte: {', '.join(sorted(set(unread)))}.")
+    if left:
+        fail(f"Das Projekt {clean(project['name'])} ist eingerichtet, die Rechte des Scaffolds sind aber nicht vollständig "
+             "abgegeben. Ein Projektadmin entfernt den Rest von Hand (README, Rechteabgabe):", *dict.fromkeys(left))
+    set_variable("seedHandOver", "done")
+    log(f"Rechte in {clean(project['name'])} abgegeben: Das Scaffold ist dort in keiner Gruppe und hat keine eigenen Einträge.")
+    return 0
+
+
+def run_state(storage: Storage, name: str, ado_project: str) -> int:
+    """Vor check, nur lesend. Gehört der Name einem anderen Projekt, meldet das später reserve."""
+    problems = name_problems(name)
+    if problems:
+        fail(*problems)
+    owner = registry_owner(storage.read(f"{REGISTRY_PREFIX}{name}.json") or "")
+    if owner.get("handedOver") and str(owner.get("adoProject", "")).lower() == ado_project.lower():
+        set_variable("seedHandedOver", str(owner["handedOver"]))
+        log(f"Projekt {clean(owner['adoProject'])} ist laut Registry seit {clean(owner['handedOver'])} abgegeben.")
+    else:
+        log("Laut Registry nicht abgegeben.")
+    return 0
+
+
+def run_mark(storage: Storage, name: str, project_id: str, build_id: str) -> int:
+    blob = f"{REGISTRY_PREFIX}{name}.json"
+    owner = registry_owner(storage.read(blob) or "")
+    if owner.get("projectId") != project_id:
+        fail(f"Registry: Eintrag {clean(name)} fehlt oder gehört zu einem anderen Projekt.")
+    storage.replace(blob, json.dumps({**owner, "handedOver": utc_now(), "handedOverBuildId": build_id}, indent=2))
+    log(f"Abgabe in der Registry festgehalten ({blob}).")
+    return 0
+
+
+# --- result ------------------------------------------------------------------------------------
+
+def run_result(path: str, env: "dict[str, str] | os._Environ[str]") -> int:
+    """scaffold-result.json: was der Lauf angelegt hat, für Programme. Ohne Namen von Personen und ohne
+    Geheimnisse. Nur eine Zusammenfassung; maßgeblich ist, was in Azure DevOps steht."""
+    def value(name: str) -> str | None:
+        text = env.get(name, "")
+        # Eine nicht gesetzte Pipeline-Variable bleibt als "$(name)" stehen.
+        return None if not text or text.startswith("$(") else text
+
+    name, environments = value("SEED_NAME"), environments_from_json(value("SEED_ENVIRONMENTS") or "[]")
+    # Bei new stehen sie, sobald Terraform die Pipeline angelegt hat; migrate nennt keine Pipeline.
+    connected = value("SEED_PIPELINE_ID") is not None or (
+        value("SEED_MODE") == "migrate" and value("SEED_DRY_RUN") != "true" and str(value("AGENT_JOBSTATUS")).startswith("Succeeded"))
+    data = {
+        "schema": 1,
+        "operationId": value("SEED_OPERATION_ID"),
+        "buildId": value("BUILD_BUILDID"),
+        "commit": value("BUILD_SOURCEVERSION"),
+        "policyCommit": value("SEED_POLICY_COMMIT"),
+        "generatedAt": utc_now(),
+        "status": value("AGENT_JOBSTATUS"),
+        "mode": value("SEED_MODE"),
+        "dryRun": value("SEED_DRY_RUN") == "true",
+        "name": name,
+        "project": {"id": value("SEED_PROJECT_ID"), "name": value("SEED_PROJECT_NAME") or value("SEED_ADO_PROJECT")},
+        "repository": value("SEED_REPOSITORY"),
+        "environments": environments,
+        "serviceConnections": [environment_connection(name or "", e) for e in environments] if connected else [],
+        "pipelineId": value("SEED_PIPELINE_ID"),
+        "firstRun": {"id": value("SEED_FIRST_RUN_ID"), "url": value("SEED_FIRST_RUN_URL")} if value("SEED_FIRST_RUN_ID") else None,
+        "permit": value("SEED_PERMIT"),
+        "handOver": value("SEED_HAND_OVER"),
+        "versions": {"seed-pipelines": value("SEED_PIPELINES_VERSION"), "seed-template": value("SEED_TEMPLATE_REF"),
+                     "seed-terraform": value("SEED_TERRAFORM_VERSION")},
+    }
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+    log(f"Ergebnis geschrieben: {os.path.basename(path)}")
+    return 0
+
+
 # --- Aufruf ------------------------------------------------------------------------------------
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1504,6 +2082,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     check.add_argument("--auth", default=auth_default)
     check.add_argument("--environments-json", default="[]")
     check.add_argument("--environment-targets-json", default="{}", help="environmentTargets: {env: {subscriptionId}}")
+    check.add_argument("--handed-over", default=os.environ.get("SEED_HANDED_OVER", ""),
+                       help="Zeitpunkt der Abgabe laut Registry (state)")
 
     create = sub.add_parser("create-project", help="Azure-DevOps-Projekt anlegen (createProject)")
     create.add_argument("--ado-project", required=True)
@@ -1525,6 +2105,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     reserve.add_argument("--environment-targets-json", default="{}")
     reserve.add_argument("--requested-by", default=os.environ.get("BUILD_REQUESTEDFOR", ""))
     reserve.add_argument("--build-id", default=os.environ.get("BUILD_BUILDID", ""))
+    reserve.add_argument("--project-created", default=os.environ.get("SEED_PROJECT_CREATED", ""),
+                         help="true: create-project hat das Projekt in diesem Lauf angelegt")
     reserve.add_argument("--dry-run", action="store_true")
 
     identity = sub.add_parser("identity", help="Projektidentität in Azure (identity) oder ihr Federated Credential (identity federate)")
@@ -1576,6 +2158,41 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     run.add_argument("--name", default="", help="mit --environments-json: sc-<name>-<env> je Umgebung berechtigen")
     run.add_argument("--environments-json", default="[]")
     run.add_argument("--no-start", action="store_true")
+
+    policy = sub.add_parser("policy", help="Eingaben gegen die Regeldatei auf main des Scaffold-Repos")
+    policy.add_argument("--path", required=True, help="Pfad der Regeldatei im Scaffold-Repo, etwa policy.json")
+    policy.add_argument("--repository-id", default=os.environ.get("BUILD_REPOSITORY_ID", ""))
+    policy.add_argument("--ado-project", required=True)
+    policy.add_argument("--approvers-json", default="[]")
+    policy.add_argument("--approver-groups-json", default="[]")
+    policy.add_argument("--requester-can-approve", required=True, choices=("true", "false"))
+    policy.add_argument("--min-reviewers", required=True, type=int)
+    policy.add_argument("--pipelines-version", required=True)
+    policy.add_argument("--template-version", required=True)
+    policy.add_argument("--terraform-version", required=True, help="Tag von seed-terraform (terraformModuleVersion)")
+
+    permit = sub.add_parser("permit", help="Permit dieser Pipeline für das Repo des neuen Projekts")
+    permit.add_argument("--project-id", required=True)
+    permit.add_argument("--repository", required=True)
+    permit.add_argument("--pipeline-id", default=os.environ.get("SYSTEM_DEFINITIONID", ""))
+
+    state = sub.add_parser("state", help="Ist das Projekt laut Registry schon abgegeben?")
+    mark = sub.add_parser("mark", help="Abgabe in der Registry festhalten")
+    for command in (state, mark):
+        command.add_argument("--name", required=True)
+        command.add_argument("--storage-account", required=True)
+        command.add_argument("--container", required=True)
+    state.add_argument("--ado-project", required=True)
+    mark.add_argument("--project-id", required=True)
+    mark.add_argument("--build-id", default=os.environ.get("BUILD_BUILDID", ""))
+
+    hand_over = sub.add_parser("hand-over", help="Rechte des Scaffolds im selbst angelegten Projekt abgeben")
+    hand_over.add_argument("--project-id", required=True)
+    hand_over.add_argument("--requester-id", default=os.environ.get("BUILD_REQUESTEDFORID", ""))
+    hand_over.add_argument("--project-created", default=os.environ.get("SEED_PROJECT_CREATED", ""))
+
+    result = sub.add_parser("result", help="scaffold-result.json schreiben, Werte aus der Umgebung")
+    result.add_argument("--output", required=True)
     return parser.parse_args(argv)
 
 
@@ -1586,6 +2203,16 @@ def environments_from_json(text: str) -> list[str]:
         fail(f"environments ist kein JSON: {error}")
     if not isinstance(data, list) or not all(isinstance(e, str) for e in data):
         fail("environments: erwartet eine Liste von Namen, z. B. [dev, prod].")
+    return data
+
+
+def string_list(text: str, what: str) -> list[str]:
+    try:
+        data = json.loads(text or "[]")
+    except ValueError as error:
+        fail(f"{what} ist kein JSON: {error}")
+    if not isinstance(data, list) or not all(isinstance(e, str) for e in data):
+        fail(f"{what}: erwartet eine Liste von Texten.")
     return data
 
 
@@ -1616,11 +2243,17 @@ def targets_from_json(text: str) -> dict[str, str]:
 def main(argv: list[str], ado_factory: Callable[[], AzureDevOps] = AzureDevOps.from_environment,
          runner: Runner = az_runner, git: GitRunner = git_runner) -> int:
     args = parse_args(argv)
+    if args.command == "result":
+        return run_result(args.output, os.environ)
+    if args.command == "state":
+        return run_state(Storage(runner, args.storage_account, args.container), args.name, args.ado_project)
+    if args.command == "mark":
+        return run_mark(Storage(runner, args.storage_account, args.container), args.name, args.project_id, args.build_id)
     if args.command == "reserve":
         return run_reserve(ReserveOptions(
             args.name, args.mode, args.storage_account, args.container, args.project_id, args.project_name,
             args.repository, environments_from_json(args.environments_json), args.requested_by, args.build_id,
-            args.dry_run, targets_from_json(args.environment_targets_json)), runner)
+            args.dry_run, targets_from_json(args.environment_targets_json), args.project_created == "true"), runner)
     if args.command == "identity":
         if args.action == "federate":
             return run_federate(FederateOptions(args.name, args.identity_resource_group,
@@ -1660,11 +2293,22 @@ def main(argv: list[str], ado_factory: Callable[[], AzureDevOps] = AzureDevOps.f
     central_id = os.environ.get("SYSTEM_TEAMPROJECTID", "")
     if not central_id:
         fail("SYSTEM_TEAMPROJECTID fehlt.")
+    if args.command == "policy":
+        return run_policy(ado, central_id, PolicyOptions(
+            args.path, args.repository_id, args.ado_project, string_list(args.approvers_json, "approvers"),
+            string_list(args.approver_groups_json, "approverGroups"), args.requester_can_approve == "true",
+            args.min_reviewers, {"seed-pipelines": args.pipelines_version, "seed-template": args.template_version,
+                                 "seed-terraform": args.terraform_version}))
+    if args.command == "permit":
+        return run_permit(ado, central_id, args.project_id, args.repository, args.pipeline_id)
+    if args.command == "hand-over":
+        return run_hand_over(ado, central_id, args.project_id, args.requester_id, args.project_created == "true")
     if args.command == "check":
         return run_check(ado, CheckOptions(args.name, args.mode, args.ado_project, args.repository,
                                            args.allowed_projects, args.member_group, args.requester_id,
                                            args.connection, args.auth, environments_from_json(args.environments_json),
-                                           targets_from_json(args.environment_targets_json)), central_id)
+                                           targets_from_json(args.environment_targets_json),
+                                           "" if args.handed_over.startswith("$(") else args.handed_over), central_id)
     return run_share(ado, central_id, args.project_id, args.connection)
 
 

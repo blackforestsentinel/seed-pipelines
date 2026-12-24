@@ -13,6 +13,8 @@
 #                 extension.signing als CRX signiert und für verwaltete Geräte veröffentlicht
 #                 (Environment <project>-<env>-app, lässt sich einzeln neu starten); mit
 #                 extraDeploySteps danach der Job extra mit den eigenen Skripten des Projekts
+# Mit additionalSites baut build je weiterer Webseite einen eigenen Job site_<name>; deploy_<env>
+# rollt sie als benannte Umgebung derselben Static Web App aus.
 # Mit frontend: false (Projekt ohne Frontend) entfallen alle Schritte der Static Web App.
 #
 # PR-Läufe (Build.Reason PullRequest, ausgelöst von der Branch-Policy) und Läufe mit
@@ -102,6 +104,18 @@ parameters:
   # Scheitert ein Schritt, scheitert der Build. Die Schritte bekommen keine Service Connection.
   - name: extraBuildSteps
     type: stepList
+    default: []
+
+  # Weitere Webseiten neben dem Frontend, jede als benannte Umgebung derselben Static Web App mit
+  # eigener Adresse (README, Weitere Webseiten). Eine Liste aus Einträgen mit:
+  #   name        Name der Umgebung, Teil der Adresse: a-z und 0-9, Buchstabe zuerst, höchstens 16
+  #   path        Ordner im Repo, ein eigenes npm-Projekt mit package-lock.json, npm test und
+  #               npm run build
+  #   outputPath  optional, Ausgabe von npm run build darunter (Standard dist)
+  # Jede Seite baut ein eigener Job auf frischem Agent, getrennt vom Frontend, und das Template
+  # ändert ihre Dateien nicht mehr: Der Smoke-Test vergleicht, was online steht, mit dem Build.
+  - name: additionalSites
+    type: object
     default: []
 
   # Projektspezifische Skripte nach dem App-Deploy einer Umgebung, etwa eine Container App neben der
@@ -373,6 +387,74 @@ stages:
                 env:
                   SEED_EXTRA_DEPLOY_STEPS: ${{ convertToJson(parameters.extraDeploySteps) }}
                   SEED_EXTRA_DEPLOY_ARTIFACTS: ${{ convertToJson(parameters.extraDeployArtifacts) }}
+          # Form der weiteren Webseiten (additionalSites), auch im PR-Lauf und vor deren eigenen Jobs
+          - ${{ if gt(length(parameters.additionalSites), 0) }}:
+              - bash: |
+                  set -euo pipefail
+                  python3 - <<'PY'
+                  # additional-sites
+                  import json
+                  import os
+                  import re
+                  import sys
+
+                  KEYS = {"name", "path", "outputPath"}
+                  # Buchstabe zuerst: Nur Ziffern hießen wie die Vorschau-Umgebung eines Pull Requests.
+                  NAME = re.compile(r"[a-z][a-z0-9]{0,15}")
+                  RESERVED = {"default", "production"}
+                  FOLDER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
+
+
+                  def clean(text):
+                      # Werte aus dem Projekt nur bereinigt ins Log (Logging-Befehle des Agents).
+                      return re.sub(r"[\x00-\x1f\x7f]", " ", str(text)).replace("##vso[", "##vso_[")
+
+
+                  def check(sites, frontend, frontend_path, root="."):
+                      # Fehlermeldungen zu additionalSites; leer: in Ordnung.
+                      if not isinstance(sites, list):
+                          return ["additionalSites: eine Liste aus Einträgen mit name und path erwartet."]
+                      errors = [] if frontend else ["additionalSites braucht ein Frontend: Mit frontend: false gibt es keine Static Web App."]
+                      names, paths = set(), {frontend_path.strip("/")}
+                      for number, site in enumerate(sites, 1):
+                          where = f"additionalSites, Eintrag {number}"
+                          if not isinstance(site, dict):
+                              errors.append(f"{where}: ein Eintrag mit name und path erwartet.")
+                              continue
+                          unknown = sorted(set(site) - KEYS)
+                          if unknown:
+                              errors.append(f"{where}: unbekannt {', '.join(map(clean, unknown))}; erlaubt sind name, path und outputPath.")
+                          name, path, output = str(site.get("name") or ""), str(site.get("path") or ""), str(site.get("outputPath") or "dist")
+                          if not NAME.fullmatch(name) or name in RESERVED:
+                              errors.append(f"{where}: name ist „{clean(name)}“, erwartet a-z und 0-9, Buchstabe zuerst, höchstens 16 Zeichen, nicht default oder production.")
+                          elif name in names:
+                              errors.append(f"{where}: name „{name}“ kommt doppelt vor.")
+                          names.add(name)
+                          if not FOLDER.fullmatch(output):
+                              errors.append(f"{where}: outputPath ist „{clean(output)}“, erwartet einen Ordner unter path.")
+                          if not FOLDER.fullmatch(path):
+                              errors.append(f"{where}: path ist „{clean(path)}“, erwartet einen Ordner im Repo ohne Punkte am Anfang, etwa admin-seite.")
+                          elif path in paths:
+                              errors.append(f"{where}: path „{path}“ ist schon das Frontend oder eine andere Seite.")
+                          elif not os.path.isfile(os.path.join(root, path, "package-lock.json")):
+                              errors.append(f"{where}: {path}/package-lock.json fehlt; npm ci und die Prüfung der npm-Pakete brauchen sie.")
+                          paths.add(path)
+                      return errors
+
+
+                  if __name__ == "__main__":
+                      found = check(json.loads(os.environ["SEED_ADDITIONAL_SITES"]), os.environ["SEED_FRONTEND"] == "true", os.environ["SEED_FRONTEND_PATH"])
+                      for message in found:
+                          print(f"##vso[task.logissue type=error]{message}")
+                      if found:
+                          sys.exit(1)
+                      print("Weitere Webseiten: Form in Ordnung. Jede baut ein eigener Job nach diesem.")
+                  PY
+                displayName: Weitere Webseiten prüfen
+                env:
+                  SEED_ADDITIONAL_SITES: ${{ convertToJson(parameters.additionalSites) }}
+                  SEED_FRONTEND: ${{ lower(parameters.frontend) }}
+                  SEED_FRONTEND_PATH: ${{ parameters.frontendPath }}
           # Warnung, wenn Template-Ref, Modul-Refs oder Seed-Pakete hinter dem neuesten Release liegen
           - template: steps/seed-versions.yml
             parameters:
@@ -611,6 +693,102 @@ stages:
               - publish: ${{ parameters.extension.path }}/${{ coalesce(parameters.extension.outputPath, 'dist') }}
                 artifact: extension
                 displayName: Artefakt extension
+
+      # Weitere Webseiten (Parameter additionalSites): je Seite ein eigener Job, damit auf seinem Agent
+      # weder Pakete des Frontends noch Schritte des Projekts gelaufen sind. Er beginnt erst nach dem
+      # Job build, der ihre Angaben und jede package-lock.json im Repo prüft (steps/npm-checks.yml).
+      - ${{ if parameters.frontend }}:
+          - ${{ each site in parameters.additionalSites }}:
+              - job: site_${{ site.name }}
+                displayName: Webseite ${{ site.name }}
+                dependsOn: build
+                pool:
+                  ${{ if eq(parameters.pool, '') }}:
+                    vmImage: ${{ parameters.vmImage }}
+                  ${{ else }}:
+                    name: ${{ parameters.pool }}
+                workspace:
+                  clean: all
+                steps:
+                  - checkout: self
+                    fetchDepth: 1
+                    displayName: Projekt auschecken
+                  - task: UseNode@1
+                    displayName: Node ${{ parameters.nodeVersion }}
+                    inputs:
+                      version: ${{ parameters.nodeVersion }}
+                  # Ohne Installationsskripte der Pakete
+                  - script: npm ci --ignore-scripts
+                    displayName: npm ci
+                    workingDirectory: ${{ site.path }}
+                  - script: npm test
+                    displayName: npm test
+                    workingDirectory: ${{ site.path }}
+                  - script: npm run build
+                    displayName: npm run build
+                    workingDirectory: ${{ site.path }}
+                  # Artefakt web_<name>: site/ und daneben sha256sums.txt mit jeder Datei. Danach ändert
+                  # niemand mehr etwas an den Dateien, der Smoke-Test vergleicht sie mit der Adresse.
+                  - bash: |
+                      set -euo pipefail
+                      python3 - <<'PY'
+                      # site-artifact
+                      import hashlib
+                      import json
+                      import os
+                      import re
+                      import shutil
+                      import sys
+                      from pathlib import Path
+
+
+                      def problems(source):
+                          # Was erst nach dem Deploy auffiele; leer: in Ordnung.
+                          if not (source / "index.html").is_file():
+                              return ["index.html fehlt. npm run build muss die fertige Seite nach outputPath legen (Standard dist)."]
+                          if any(path.is_symlink() for path in source.rglob("*")):
+                              return ["Symbolische Links in der fertigen Seite sind nicht erlaubt."]
+                          try:
+                              config = json.loads((source / "staticwebapp.config.json").read_text(encoding="utf-8"))
+                          except FileNotFoundError:
+                              return ["staticwebapp.config.json fehlt: Ohne sie hätte die Seite keine Security-Header."]
+                          except ValueError as error:
+                              return [f"staticwebapp.config.json ist kein gültiges JSON: {error}"]
+                          headers = config.get("globalHeaders") if isinstance(config, dict) else None
+                          csp = next((v for k, v in headers.items() if k.lower() == "content-security-policy"), "") if isinstance(headers, dict) else ""
+                          if not csp:
+                              return ["staticwebapp.config.json braucht globalHeaders mit einer Content-Security-Policy."]
+                          if "__API_ORIGIN__" in csp:
+                              return ["Die Content-Security-Policy enthält den Platzhalter __API_ORIGIN__; in weiteren Webseiten ersetzt ihn das Template nicht."]
+                          return []
+
+
+                      def pack(source, target):
+                          shutil.copytree(source, target / "site")
+                          files = sorted(p for p in (target / "site").rglob("*") if p.is_file())
+                          lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(target / 'site').as_posix()}\n" for p in files]
+                          (target / "sha256sums.txt").write_text("".join(lines), encoding="utf-8")
+                          return len(files)
+
+
+                      if __name__ == "__main__":
+                          source = Path(os.environ["SEED_SITE_OUTPUT"])
+                          found = problems(source)
+                          for message in found:
+                              text = re.sub(r"[\x00-\x1f\x7f]", " ", message).replace("##vso[", "##vso_[")
+                              print(f"##vso[task.logissue type=error]{text}")
+                          if found:
+                              sys.exit(1)
+                          print(f"{pack(source, Path(os.environ['SEED_SITE_ARTIFACT']))} Dateien mit SHA-256 festgehalten.")
+                      PY
+                    displayName: Fertige Seite prüfen, Prüfsummen
+                    env:
+                      SEED_SITE_OUTPUT: ${{ site.path }}/${{ coalesce(site.outputPath, 'dist') }}
+                      SEED_SITE_ARTIFACT: $(Build.ArtifactStagingDirectory)/web_${{ site.name }}
+                  - ${{ if not(or(eq(variables['Build.Reason'], 'PullRequest'), parameters.validationOnly)) }}:
+                      - publish: $(Build.ArtifactStagingDirectory)/web_${{ site.name }}
+                        artifact: web_${{ site.name }}
+                        displayName: Artefakt web_${{ site.name }}
 
   # PR-Läufe enden nach dem Build: Plan, Apply und Deploy entstehen gar nicht erst, damit
   # brauchen sie weder Service Connection noch Environments.
@@ -859,6 +1037,9 @@ stages:
                         - ${{ if parameters.frontend }}:
                             - download: current
                               artifact: web
+                            - ${{ each site in parameters.additionalSites }}:
+                                - download: current
+                                  artifact: web_${{ site.name }}
                         - download: current
                           artifact: tfoutputs_${{ env.name }}
                         - download: current
@@ -953,6 +1134,9 @@ stages:
                                 # Deployment-Token bei jedem Deploy neu: azurerm_static_web_app liest ihn mit in
                                 # den Terraform-State und in jeden Plan. Nach dem Zurücksetzen gelten diese
                                 # Kopien nicht mehr; der neue Token steht nur in der geheimen Variable.
+                                # Nach den Deploys verwirft ihn ein eigener Schritt; die Variable sagt ihm, dass
+                                # es einen Token gibt.
+                                echo "##vso[task.setvariable variable=swa_token_issued]true"
                                 az staticwebapp secrets reset-api-key --name "$(tf_static_web_app_name)" --resource-group "$rg" -o none
                                 token="$(az staticwebapp secrets list --name "$(tf_static_web_app_name)" --resource-group "$rg" --query properties.apiKey -o tsv)"
                                 echo "##vso[task.setvariable variable=swa_token;issecret=true]$token"
@@ -977,6 +1161,50 @@ stages:
                                 skip_app_build: true
                                 skip_api_build: true
                                 azure_static_web_apps_api_token: $(swa_token)
+
+                            # Weitere Webseiten (additionalSites): dieselbe Static Web App, benannte Umgebung
+                            - ${{ each site in parameters.additionalSites }}:
+                                - task: AzureStaticWebApp@0
+                                  displayName: Webseite ${{ site.name }} deployen
+                                  inputs:
+                                    cwd: $(Pipeline.Workspace)/web_${{ site.name }}/site
+                                    app_location: /
+                                    skip_app_build: true
+                                    skip_api_build: true
+                                    deployment_environment: ${{ site.name }}
+                                    azure_static_web_apps_api_token: $(swa_token)
+
+                            # Der Token dieses Laufs gilt ab hier nicht mehr, auch nach einem Fehler oder Abbruch.
+                            # Den neuen liest niemand; die ausgelieferten Seiten laufen weiter.
+                            - task: AzureCLI@2
+                              displayName: Deployment-Token der Static Web App verwerfen
+                              condition: and(always(), eq(variables['swa_token_issued'], 'true'))
+                              env:
+                                SEED_SITES: ${{ join(' ', parameters.additionalSites.*.name) }}
+                              inputs:
+                                azureSubscription: ${{ coalesce(env.serviceConnection, parameters.serviceConnection) }}
+                                scriptType: bash
+                                scriptLocation: inlineScript
+                                inlineScript: |
+                                  set -euo pipefail
+                                  app=(--name "$(tf_static_web_app_name)" --resource-group "$(tf_resource_group_name)")
+                                  for attempt in 1 2 3 4; do
+                                    if az staticwebapp secrets reset-api-key "${app[@]}" -o none; then
+                                      echo "Deployment-Token zurückgesetzt."
+                                      break
+                                    fi
+                                    if [ "$attempt" = 4 ]; then
+                                      echo "##vso[task.logissue type=error]Deployment-Token nicht zurückgesetzt. Er gilt noch: den Lauf wiederholen oder den Token im Portal zurücksetzen (Static Web App, Manage deployment token)."
+                                      exit 1
+                                    fi
+                                    sleep 10
+                                  done
+                                  # Adressen der weiteren Webseiten für den Smoke-Test; fehlt eine, meldet er es.
+                                  for site in $SEED_SITES; do
+                                    host="$(az staticwebapp environment show "${app[@]}" --environment-name "$site" --query hostname -o tsv || true)"
+                                    echo "Webseite $site: https://$host"
+                                    echo "##vso[task.setvariable variable=site_host_$site]$host"
+                                  done
 
                         # Kudu-Status je Deployment: 0 bis 2 läuft, 3 fehlgeschlagen, 4 erfolgreich,
                         # 5 abgebrochen, 6 teilweise erfolgreich. Eine frisch angelegte Function
@@ -1037,6 +1265,8 @@ stages:
                         - template: steps/smoke-test.yml
                           parameters:
                             frontend: ${{ parameters.frontend }}
+                            ${{ if parameters.frontend }}:
+                              additionalSites: ${{ parameters.additionalSites }}
                             smokeTest: ${{ parameters.smokeTest }}
                             projectDir: $(Pipeline.Workspace)/tfoutputs_${{ env.name }}
 
