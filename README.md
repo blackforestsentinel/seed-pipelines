@@ -994,7 +994,7 @@ Mit `handOver: true` gibt das Scaffold am Ende von `new` seine Rechte in einem A
 4. Ist die startende Person Projektadministrator, verlässt sie `Contributors`: Die Verbote dieser Gruppe am Repo gingen sonst vor.
 5. Das Scaffold sieht nach, was geblieben ist, und verlässt zuletzt *Project Administrators*.
 
-Scheitert Schritt 1 oder 2, ist nichts abgegeben, und der Lauf lässt sich wiederholen. Bleibt danach etwas übrig, scheitert der Lauf und nennt jeden Eintrag; das Projekt ist dann fertig eingerichtet, und ein Projektadmin entfernt den Rest unter Project settings (Permissions, bei Service Connections und Environments unter Security).
+Scheitert Schritt 1 oder 2, ist nichts abgegeben, und der Lauf lässt sich wiederholen. Was gerade entfernt wurde, zeigt Azure DevOps mitunter noch kurz an; der Lauf sieht deshalb bis zu einer Minute lang wiederholt nach. Bleibt danach etwas übrig, scheitert er und nennt jeden Eintrag samt Ablehnungen; das Projekt ist dann fertig eingerichtet, und ein Projektadmin entfernt den Rest unter Project settings (Permissions, bei Service Connections und Environments unter Security).
 
 Die Registry hält die Abgabe fest (`handedOver`). Ein weiterer Lauf gegen das Projekt endet mit dieser Auskunft, bevor er etwas ändert. Soll das Scaffold dort noch einmal arbeiten, etwa für eine weitere Umgebung, schaltet ein Projektadmin es mit dem [Opt-in](#vorhandene-projekte-opt-in-mit-einem-klick) frei und nimmt es danach selbst wieder heraus.
 
