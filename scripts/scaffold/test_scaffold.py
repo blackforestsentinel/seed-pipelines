@@ -1446,8 +1446,9 @@ class PermitTest(unittest.TestCase):
         return variables(out, "seedPermit"), out
 
     def test_erteilt(self):
-        granted, _ = self.permit({("PATCH", self.URL): {}, ("GET", self.URL): {"pipelines": [{"id": 65, "authorized": True}]}})
+        granted, out = self.permit({("PATCH", self.URL): {}, ("GET", self.URL): {"pipelines": [{"id": 65, "authorized": True}]}})
         self.assertEqual(granted, "granted")
+        self.assertNotIn("type=warning", out)
         patch = next(c for c in self.fake.calls if c[0] == "PATCH")
         self.assertEqual(patch[2], {"pipelines": [{"id": 65, "authorized": True}]})
 
@@ -1458,7 +1459,36 @@ class PermitTest(unittest.TestCase):
             with self.subTest(case=case):
                 granted, out = self.permit(routes)
                 self.assertEqual(granted, "manual")
-                self.assertIn("View, Permit", out)
+                # Als Warnung, damit der grüne Lauf den offenen Handgriff in der Übersicht zeigt.
+                warnings = [line for line in out.splitlines() if line.startswith("##vso[task.logissue type=warning]")]
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("View, Permit", warnings[0])
+                self.assertIn("mode new", warnings[0])
+
+    def test_unsichtbares_repo_nennt_den_grund(self):
+        _, out = self.permit({("GET", f"{ORG}/{TARGET}/_apis/git/repositories/kundenportal"): None})
+        self.assertIn("nur Repos, die der Lauf selbst referenziert", out)
+        self.assertEqual([c[0] for c in self.fake.calls], ["GET"])
+
+
+class RefusalTest(unittest.TestCase):
+    def test_request_merkt_sich_die_ablehnung(self):
+        ado = scaffold.AzureDevOps(ORG, "token")
+        original = scaffold.urllib.request.urlopen
+        self.addCleanup(setattr, scaffold.urllib.request, "urlopen", original)
+
+        def refuse(request, timeout):
+            raise scaffold.urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, io.BytesIO(b"TF50309: ##vso[x]"))
+        scaffold.urllib.request.urlopen = refuse
+        self.assertIsNone(ado.request("DELETE", f"{ORG}/x", missing_ok=True))
+        self.assertTrue(ado.refusal.startswith("403 TF50309"))
+        self.assertNotIn("##vso[", ado.refusal)
+
+        class Answer(io.BytesIO):
+            status = 200
+        scaffold.urllib.request.urlopen = lambda request, timeout: Answer(b"{}")
+        self.assertEqual(ado.request("DELETE", f"{ORG}/x", missing_ok=True), {})
+        self.assertEqual(ado.refusal, "")
 
 
 # --- hand-over ---------------------------------------------------------------------------------
@@ -1494,10 +1524,12 @@ class FakeOrganization(scaffold.AzureDevOps):
         self.keep = {(ep, "endpoints/Collection/e-github"), (GIT_NS, f"repoV2/{CENTRAL}"), (BUILD_NS, "anderes/96")}
         self.group_roles = {}
         self.stubborn, self.refuse = set(stubborn), set(refuse)
+        self.status = 403
         self.log = []
 
     def request(self, method, url, body=None, missing_ok=False):
         result = self.answer(method, scaffold.urllib.parse.unquote(url), body)
+        self.refusal = "" if result is not None else f"{self.status} abgelehnt"
         if result is None and not missing_ok:
             scaffold.fail(f"403 {method} {url}")
         return result
@@ -1580,12 +1612,13 @@ class FakeOrganization(scaffold.AzureDevOps):
 
 class HandOverTest(unittest.TestCase):
     def hand_over(self, org, created=True, requester=PERSON):
-        """Ausgabe und Fehlertext (None: in Ordnung)."""
+        """Ausgabe und Fehlertext (None: in Ordnung). Pausen zählt slept, ohne zu warten."""
+        self.slept = []
         with contextlib.redirect_stdout(io.StringIO()) as out:
             saved = os.environ.get("TF_BUILD")
             os.environ["TF_BUILD"] = "True"
             try:
-                self.assertEqual(scaffold.run_hand_over(org, CENTRAL, TARGET, requester, created, lambda seconds: None), 0)
+                self.assertEqual(scaffold.run_hand_over(org, CENTRAL, TARGET, requester, created, self.slept.append), 0)
                 error = None
             except scaffold.ScaffoldError as caught:
                 error = str(caught)
@@ -1685,7 +1718,106 @@ class HandOverTest(unittest.TestCase):
         org = FakeOrganization(refuse=[f"/memberships/{MY_SUBJECT}/{ADMINS}"])
         out, error = self.hand_over(org)
         self.assertEqual(variables(out, "seedHandOver"), "partial")
+        self.assertIn("Mitglied von Project Administrators (Entfernen abgelehnt: 403 abgelehnt)", error)
+        # Nach einer Ablehnung hilft Warten nicht.
+        self.assertEqual(self.slept, [])
+
+    def stale(self, path, reads):
+        """Entfernte Mitgliedschaften unter path zeigt Azure DevOps noch reads-mal; None: für immer."""
+        class Stale(FakeOrganization):
+            def __init__(self):
+                super().__init__()
+                self.before, self.left = {}, reads
+
+            def answer(self, method, url, body):
+                current = super().answer(method, url, body)
+                if path not in url or method not in ("GET", "DELETE"):
+                    return current
+                if method == "DELETE":
+                    self.removed = True
+                elif not getattr(self, "removed", False):
+                    self.before[url] = current
+                elif self.left is None or self.left > 0:
+                    self.left = self.left and self.left - 1
+                    return self.before.get(url, {})
+                return current
+        return Stale()
+
+    def test_eigene_mitgliedschaft_noch_kurz_zu_sehen(self):
+        org = self.stale(f"/memberships/{MY_SUBJECT}/{ADMINS}", 2)
+        out, error = self.hand_over(org)
+        self.assertIsNone(error)
+        self.assertEqual((variables(out, "seedHandOver"), len(self.slept)), ("done", 2))
+        self.assertEqual(sum(call[:2] == ("DELETE", f"/_apis/graph/memberships/{MY_SUBJECT}/{ADMINS}") for call in org.log), 1)
+
+    def test_eigene_mitgliedschaft_dauerhaft_zu_sehen(self):
+        out, error = self.hand_over(self.stale(f"/memberships/{MY_SUBJECT}/{ADMINS}", None))
+        self.assertEqual(variables(out, "seedHandOver"), "partial")
         self.assertIn("Mitglied von Project Administrators", error)
+        self.assertNotIn("Entfernen abgelehnt", error)
+        self.assertTrue(30 <= sum(self.slept) <= 60, self.slept)
+
+    def test_person_noch_kurz_in_contributors_zu_sehen(self):
+        org = self.stale(f"/memberships/aad.person/{CONTRIBS}", 1)
+        out, error = self.hand_over(org)
+        self.assertIsNone(error)
+        self.assertEqual((variables(out, "seedHandOver"), len(self.slept)), ("done", 1))
+
+    def test_eintrag_noch_kurz_zu_sehen(self):
+        class Late(FakeOrganization):
+            looks = 0
+
+            def answer(self, method, url, body):
+                if method == "GET" and f"/accesscontrollists/{BUILD_NS}" in url:
+                    self.looks += 1
+                    if self.looks == 2:
+                        return {"value": [{"token": f"{TARGET}/12", "acesDictionary": {MY_DESCRIPTOR: {"allow": 3, "deny": 0}}}]}
+                return super().answer(method, url, body)
+        out, error = self.hand_over(Late())
+        self.assertIsNone(error)
+        self.assertEqual((variables(out, "seedHandOver"), len(self.slept)), ("done", 1))
+
+    def test_entfernen_beantwortet_mit_nicht_vorhanden(self):
+        # 404 auf das DELETE: nichts zu entfernen, es zählt das Nachsehen.
+        org = FakeOrganization()
+        original = org.answer
+
+        def answer(method, url, body):
+            if method == "DELETE" and f"/memberships/{MY_SUBJECT}/{ADMINS}" in url:
+                org.members[ADMINS].discard(MY_SUBJECT)
+                org.status = 404
+                return None
+            return original(method, url, body)
+        org.answer = answer
+        self.assertIsNone(self.hand_over(org)[1])
+
+    def test_entfernen_und_nachsehen_abgelehnt(self):
+        # Weder entfernt noch lesbar ist kein Beleg für die Abgabe.
+        class Closed(FakeOrganization):
+            def answer(self, method, url, body):
+                if f"/memberships/{MY_SUBJECT}/{ADMINS}" in url:
+                    return None
+                return super().answer(method, url, body)
+        out, error = self.hand_over(Closed())
+        self.assertEqual(variables(out, "seedHandOver"), "partial")
+        self.assertIn("Entfernen abgelehnt", error)
+
+    def test_eigene_gruppen_nicht_lesbar(self):
+        class Blind(FakeOrganization):
+            def answer(self, method, url, body):
+                return None if "direction=Up" in url else super().answer(method, url, body)
+        out, error = self.hand_over(Blind())
+        self.assertEqual(variables(out, "seedHandOver"), "partial")
+        self.assertIn("Gruppen (nicht prüfbar)", error)
+
+    def test_abgelehntes_entfernen_steht_beim_rest(self):
+        org = FakeOrganization(refuse=[f"/memberships/{MY_SUBJECT}/{TEAM}"])
+        _, error = self.hand_over(org)
+        self.assertIn("Mitglied von [Projekt-0099]\\Projekt-0099 Team", error)
+        self.assertIn("Entfernen abgelehnt, [Projekt-0099]\\Projekt-0099 Team: 403 abgelehnt", error)
+        org = FakeOrganization(refuse=[f"/memberships/{MY_SUBJECT}/{TEAM}"])
+        org.status = 404
+        self.assertNotIn("Entfernen abgelehnt", self.hand_over(org)[1])
 
     def test_unlesbare_zugriffsliste_gilt_nicht_als_leer(self):
         class Blind(FakeOrganization):
@@ -1829,6 +1961,12 @@ class ResultTest(unittest.TestCase):
             "serviceConnections": ["sc-kundenportal-dev", "sc-kundenportal-prod"], "pipelineId": "12",
             "firstRun": {"id": "5", "url": "https://dev.azure.com/org/x"}, "permit": None, "handOver": "done",
             "versions": {"seed-pipelines": "v0.26.0", "seed-template": "v0.23.0", "seed-terraform": "v0.22.0"}})
+
+    def test_offener_handgriff_nach_create_project(self):
+        data = self.result(AGENT_JOBSTATUS="Succeeded", SEED_MODE="createProject", SEED_DRY_RUN="false", SEED_NAME="kundenportal",
+                           SEED_ENVIRONMENTS='["dev"]', SEED_PROJECT_ID=TARGET, SEED_REPOSITORY="kundenportal", SEED_PERMIT="manual")
+        self.assertEqual((data["status"], data["permit"], data["project"]["id"], data["repository"]),
+                         ("Succeeded", "manual", TARGET, "kundenportal"))
 
     def test_nach_einem_fehler_im_ersten_schritt(self):
         data = self.result(AGENT_JOBSTATUS="Failed", SEED_MODE="new", SEED_DRY_RUN="true", SEED_NAME="kundenportal",

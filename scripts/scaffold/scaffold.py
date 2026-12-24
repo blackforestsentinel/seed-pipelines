@@ -195,6 +195,8 @@ class AzureDevOps:
         name = self.org.rsplit("/", 1)[-1]
         self.vssps = f"https://vssps.dev.azure.com/{name}"
         self.token = token
+        # Antwort auf den letzten Aufruf, wenn missing_ok sie zu None gemacht hat: Status und Text; sonst leer
+        self.refusal = ""
 
     @classmethod
     def from_environment(cls) -> "AzureDevOps":
@@ -206,6 +208,7 @@ class AzureDevOps:
 
     def request(self, method: str, url: str, body: object | None = None, missing_ok: bool = False):
         data = None if body is None else json.dumps(body).encode("utf-8")
+        self.refusal = ""
         for attempt in range(1, 6):
             request = urllib.request.Request(url, data=data, method=method, headers={
                 "Authorization": f"Bearer {self.token}",
@@ -220,6 +223,7 @@ class AzureDevOps:
                     return json.loads(raw) if raw else {}
             except urllib.error.HTTPError as error:
                 if missing_ok and error.code in (400, 401, 403, 404):
+                    self.refusal = f"{error.code} {clean(error.read().decode('utf-8', errors='replace')[:200])}".strip()
                     return None
                 if error.code in (429, 500, 502, 503, 504) and attempt < 5:
                     time.sleep(int(error.headers.get("Retry-After") or 5 * attempt))
@@ -1731,20 +1735,23 @@ def run_policy(ado: AzureDevOps, central_id: str, options: PolicyOptions, today:
 
 def run_permit(ado: AzureDevOps, central_id: str, project_id: str, repository: str, pipeline_id: str) -> int:
     """Gibt dieser Pipeline das Repo des neuen Projekts frei, damit der Lauf mit mode new nicht auf den
-    Klick View, Permit wartet. Scheitert nie: Dann bleibt es bei dem Klick (jobToken sieht ein leeres
-    Repo unter "Protect access to repositories" unter Umständen nicht)."""
+    Klick View, Permit wartet. Scheitert nie: Dann bleibt es bei dem Klick, mit einer Warnung im Lauf und
+    permit manual im Ergebnis. Unter "Protect access to repositories in YAML pipelines" ist das der
+    Normalfall: Das Job-Token gilt nur für Repos, die der Lauf referenziert, und das neue Repo kann er
+    nicht referenzieren, weil es beim Start noch nicht da war. Warten oder weitere Rechte ändern daran
+    nichts."""
     if not pipeline_id.isdigit():
         fail(f"Pipeline-ID fehlt oder ist ungültig: {clean(pipeline_id)}")
 
     def manual(reason: str) -> int:
-        log(f"Freigabe des Repos {clean(repository)} nicht erteilt ({reason}). Der nächste Lauf wartet einmal auf den Klick "
-            "View, Permit.")
+        warn(f"Ein Handgriff bleibt: Das Repo {clean(repository)} ist für diese Pipeline noch nicht freigegeben ({reason}). "
+             "Der Lauf mit mode new hält einmal an; dort auf View, Permit klicken.")
         set_variable("seedPermit", "manual")
         return 0
 
     repo = ado.request("GET", f"{repositories_api(ado, project_id)}/{q(repository)}?{API}", missing_ok=True)
     if not repo:
-        return manual("Repo für das Scaffold noch nicht sichtbar")
+        return manual("das Job-Token sieht nur Repos, die der Lauf selbst referenziert")
     url = f"{ado.org}/{central_id}/_apis/pipelines/pipelinePermissions/repository/{project_id}.{repo['id']}?{API_PREVIEW}"
     if ado.request("PATCH", url, {"pipelines": [{"id": int(pipeline_id), "authorized": True}]}, missing_ok=True) is None:
         return manual("Azure DevOps lehnt sie für das Scaffold ab")
@@ -1832,11 +1839,30 @@ def own_entries(ado: AzureDevOps, identity: dict, namespace: str, token: str) ->
                    for name, ace in (acl.get("acesDictionary") or {}).items())]
 
 
-def own_groups(ado: AzureDevOps, identity: dict, groups: list[dict]) -> list[dict]:
+def own_groups(ado: AzureDevOps, identity: dict, groups: list[dict]) -> list[dict] | None:
+    """Gruppen des Projekts, in denen das Scaffold direkt Mitglied ist; None: nicht lesbar."""
     data = ado.request("GET", f"{ado.vssps}/_apis/graph/memberships/{q(identity['subject'])}?direction=Up&{API_PREVIEW}",
-                       missing_ok=True) or {}
+                       missing_ok=True)
+    if data is None:
+        return None
     mine = {m.get("containerDescriptor") for m in data.get("value") or []}
     return [g for g in groups if g.get("descriptor") in mine]
+
+
+# Pausen beim Nachsehen, zusammen 60 Sekunden: Was gerade entfernt wurde, zeigt Azure DevOps beim Lesen
+# mitunter noch kurz an.
+SETTLE_DELAYS = (2, 3, 5, 10, 20, 20)
+
+
+def settled(look: Callable[[], list[str]], sleep: Callable[[float], None]) -> list[str]:
+    """Was look findet, sobald es leer ist, spätestens nach SETTLE_DELAYS."""
+    found = look()
+    for delay in SETTLE_DELAYS:
+        if not found:
+            break
+        sleep(delay)
+        found = look()
+    return found
 
 
 def ensure_other_administrator(ado: AzureDevOps, identity: dict, administrators: str, requester: str,
@@ -1872,7 +1898,7 @@ def run_hand_over(ado: AzureDevOps, central_id: str, project_id: str, requester_
       6  startende Person aus Contributors, wenn sie Projektadministrator ist: Die Verbote dort
          (etwa Edit policies am Repo) gälten sonst auch für sie
       7  nachsehen, was geblieben ist
-      8  die eigene Mitgliedschaft in Project Administrators
+      8  die eigene Mitgliedschaft in Project Administrators, danach nachsehen
     Scheitern 1 oder 2, ist noch nichts abgegeben, und der Lauf lässt sich wiederholen. Danach geht es
     auch nach einem Fehler weiter bis 8: Der Rest ist dann kleiner und steht in der Meldung."""
     if not created or project_id == central_id:
@@ -1922,69 +1948,95 @@ def run_hand_over(ado: AzureDevOps, central_id: str, project_id: str, requester_
     other = [(namespace, label, token.format(project=project_id)) for namespace, label, token in OTHER_ACLS]
     other += classification_tokens(ado, project_id)
 
-    def step(action: Callable[[], object]) -> None:
-        # Ab hier zählt nur, was am Ende geblieben ist (7).
+    refused: list[str] = []
+
+    def step(what: str, action: Callable[[], object]) -> bool:
+        # Ab hier zählt nur, was am Ende geblieben ist (7). Eine Ablehnung nennt die Meldung nur dann:
+        # Oft gab es nichts zu entfernen, oder ein späterer Schritt hat es erledigt.
         try:
-            action()
-        except ScaffoldError:
-            pass
+            if action() is not None:
+                return True
+            reason = ado.refusal
+        except ScaffoldError as error:
+            reason = clean(error)
+        if not reason.startswith("404"):  # 404: gab es dort nicht
+            refused.append(f"Entfernen abgelehnt, {what}: {reason}")
+        return False
 
     # 3
     set_variable("seedHandOver", "partial")
     for scope, resource in roles:
-        step(lambda: ado.request("PATCH", role_url(ado, scope, resource), [identity["id"]], missing_ok=True))
+        step(f"Rolle an {resource}", lambda: ado.request("PATCH", role_url(ado, scope, resource), [identity["id"]], missing_ok=True))
     # 4
-    member_of = []
-    step(lambda: member_of.extend(own_groups(ado, identity, groups)))
+    try:
+        member_of = own_groups(ado, identity, groups) or []
+    except ScaffoldError:
+        member_of = []  # nicht lesbar: meldet 7
     for group in member_of:
         if group["descriptor"] != administrators:
-            step(lambda: ado.request("DELETE", f"{ado.vssps}/_apis/graph/memberships/{q(identity['subject'])}/{q(group['descriptor'])}"
+            step(clean(group.get("principalName")), lambda: ado.request("DELETE", f"{ado.vssps}/_apis/graph/memberships/{q(identity['subject'])}/{q(group['descriptor'])}"
                                                f"?{API_PREVIEW}", missing_ok=True))
     # 5
-    def remove_entries(namespace: str, token: str) -> None:
+    def remove_entries(namespace: str, label: str, token: str) -> None:
         for entry in own_entries(ado, identity, namespace, token) or []:
-            ado.request("DELETE", f"{ado.org}/_apis/accesscontrolentries/{namespace}?token={q(entry)}"
-                                  f"&descriptors={q(identity['descriptor'])}&{API}", missing_ok=True)
+            step(f"{label} {clean(entry)}", lambda: ado.request(
+                "DELETE", f"{ado.org}/_apis/accesscontrolentries/{namespace}?token={q(entry)}"
+                          f"&descriptors={q(identity['descriptor'])}&{API}", missing_ok=True))
 
-    for namespace, _, token in core + other:
-        step(lambda: remove_entries(namespace, token))
+    for namespace, label, token in core + other:
+        try:
+            remove_entries(namespace, label, token)
+        except ScaffoldError:
+            pass  # nicht lesbar: meldet 7
     # 6
     contributors = by_name.get("contributors")
     if requester_is_admin and contributors:
-        step(lambda: ado.request("DELETE", f"{ado.vssps}/_apis/graph/memberships/{q(requester)}/{q(contributors)}?{API_PREVIEW}",
+        step("startende Person aus Contributors", lambda: ado.request("DELETE", f"{ado.vssps}/_apis/graph/memberships/{q(requester)}/{q(contributors)}?{API_PREVIEW}",
                                  missing_ok=True))
 
     # 7
-    left, unread = [], []
+    unread: list[str] = []
 
-    def look(namespace: str, label: str, token: str, required: bool) -> None:
-        entries = own_entries(ado, identity, namespace, token)
-        if entries is None:
-            (left if required else unread).append(f"{label} (nicht prüfbar)")
-        else:
-            left.extend(f"{label}: {clean(entry)}" for entry in entries)
-
-    def look_all() -> None:
-        for namespace, label, token in core:
-            look(namespace, label, token, True)
-        for namespace, label, token in other:
-            look(namespace, label, token, False)
-        left.extend(f"Mitglied von {clean(g.get('principalName'))}" for g in own_groups(ado, identity, groups)
-                    if g["descriptor"] != administrators)
+    def look_all() -> list[str]:
+        found = []
+        unread.clear()
+        for required, tokens in ((True, core), (False, other)):
+            for namespace, label, token in tokens:
+                entries = own_entries(ado, identity, namespace, token)
+                if entries is None:
+                    (found if required else unread).append(f"{label} (nicht prüfbar)")
+                else:
+                    found.extend(f"{label}: {clean(entry)}" for entry in entries)
+        mine = own_groups(ado, identity, groups)
+        if mine is None:
+            found.append("Gruppen (nicht prüfbar)")
+        found.extend(f"Mitglied von {clean(g.get('principalName'))}" for g in mine or [] if g["descriptor"] != administrators)
         if requester_is_admin and contributors and is_direct_member(ado, requester, contributors):
-            left.append("startende Person noch in Contributors")
+            found.append("startende Person noch in Contributors")
+        return found
 
     try:
-        look_all()
+        left = settled(look_all, sleep)
     except ScaffoldError:
-        left.append("Prüfung abgebrochen")
+        left = ["Prüfung abgebrochen"]
+    if left:
+        left += refused
 
     # 8
-    step(lambda: ado.request("DELETE", f"{ado.vssps}/_apis/graph/memberships/{q(identity['subject'])}/{q(administrators)}?{API_PREVIEW}",
-                             missing_ok=True))
-    # Ohne Rechte im Projekt antwortet Azure DevOps hier mit 401, 403 oder 404: nicht mehr Mitglied.
-    if is_direct_member(ado, identity["subject"], administrators):
-        left.append(f"Mitglied von {PROJECT_ADMINISTRATORS}")
+    own_membership = f"Mitglied von {PROJECT_ADMINISTRATORS}"
+
+    def look_membership() -> list[str]:
+        # Ohne Rechte im Projekt antwortet Azure DevOps hier mit 401, 403 oder 404: nicht mehr Mitglied.
+        return [own_membership] if is_direct_member(ado, identity["subject"], administrators) else []
+
+    if step(PROJECT_ADMINISTRATORS, lambda: ado.request(
+            "DELETE", f"{ado.vssps}/_apis/graph/memberships/{q(identity['subject'])}/{q(administrators)}?{API_PREVIEW}", missing_ok=True)):
+        left += settled(look_membership, sleep)
+    elif ado.refusal.startswith("404"):
+        left += look_membership()  # nichts zu entfernen
+    else:
+        # Abgelehnt: Warten hilft nicht, und eine abgelehnte Abfrage danach belegte nichts.
+        left.append(f"{own_membership} (Entfernen abgelehnt: {refused[-1].split(': ', 1)[1]})")
     if unread:
         warn(f"Nicht prüfbar, dort vergibt das Scaffold selbst keine Rechte: {', '.join(sorted(set(unread)))}.")
     if left:
