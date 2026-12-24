@@ -44,6 +44,26 @@ class OrderTests(unittest.TestCase):
         self.assertLess(position("displayName: Zielprojekt, Person und Repo prüfen"), new)
         self.assertLess(position("displayName: Namen prüfen und eintragen"), new)
 
+    def test_create_project_erst_der_name_dann_das_projekt(self):
+        start = position("# --- createProject: Projekt anlegen")
+        block = SCAFFOLD[start:position("# Name in die Registry", start)]
+        names = [block.index(f"displayName: {name}") for name in (
+            "Namen vormerken", "Azure-DevOps-Projekt anlegen", "Vormerkung zurücknehmen", "Repo für den nächsten Lauf freigeben")]
+        self.assertEqual(names, sorted(names))
+        # Vormerken prüft auch im dryRun; nur das Zurücknehmen entfällt dort.
+        self.assertNotIn("parameters.dryRun) }}:", block[:names[0]])
+        self.assertIn('if [ "$SEED_DRY_RUN" = true ]; then args+=(--dry-run); fi', block[names[0]:names[1]])
+        self.assertIn("${{ if not(parameters.dryRun) }}:", block[names[1]:names[2]])
+        self.assertIn("condition: and(failed(), eq(variables['seedCreationRefused'], 'true'))", block[names[2]:names[3]])
+        self.assertLess(position("displayName: Abgegebenes Projekt erkennen"), start)
+
+    def test_kennung_nur_ueber_env_und_nur_bei_create_project(self):
+        uses = [m.start() for m in re.finditer(r"\$\(seedCreationToken\)", SCAFFOLD)]
+        self.assertEqual(len(uses), 4)
+        for use in uses:
+            self.assertRegex(SCAFFOLD[SCAFFOLD.rfind("\n", 0, use):use], r"^\n +SEED_CREATION_TOKEN: $")
+            self.assertGreater(SCAFFOLD.rfind("eq(parameters.mode, 'createProject')", 0, use), 0)
+
     def test_terraform_berechtigt_nicht_selbst(self):
         config = (embedded.ROOT / CONFIG).read_text(encoding="utf-8")
         self.assertIn('"authorize_service_connections": false', config)
@@ -66,9 +86,9 @@ class OrderTests(unittest.TestCase):
 
     def test_environment_targets_ueberall_wo_umgebungen_geprueft_werden(self):
         self.assertIn("  - name: environmentTargets\n    type: object\n    default: {}\n", SCAFFOLD)
-        # check (vor allem anderen), reserve und beide Aufrufe von identity
-        self.assertEqual(SCAFFOLD.count("--environment-targets-json \"$SEED_ENVIRONMENT_TARGETS\""), 4)
-        self.assertEqual(SCAFFOLD.count("SEED_ENVIRONMENT_TARGETS: ${{ convertToJson(parameters.environmentTargets) }}"), 4)
+        # check (vor allem anderen), prepare, reserve und beide Aufrufe von identity
+        self.assertEqual(SCAFFOLD.count("--environment-targets-json \"$SEED_ENVIRONMENT_TARGETS\""), 5)
+        self.assertEqual(SCAFFOLD.count("SEED_ENVIRONMENT_TARGETS: ${{ convertToJson(parameters.environmentTargets) }}"), 5)
         check = position("displayName: Zielprojekt, Person und Repo prüfen")
         self.assertLess(position("--environment-targets-json"), check)
 
@@ -87,7 +107,7 @@ class OrderTests(unittest.TestCase):
         self.assertNotIn("SeedScaffoldPat", SCAFFOLD)
 
     def test_versionen(self):
-        for name, version in (("terraformModuleVersion", "v0.22.0"), ("pipelinesVersion", "v0.26.2"), ("templateRef", "v0.23.0")):
+        for name, version in (("terraformModuleVersion", "v0.22.0"), ("pipelinesVersion", "v0.26.3"), ("templateRef", "v0.23.0")):
             with self.subTest(name=name):
                 self.assertIn(f"  - name: {name}\n    type: string\n    default: {version}\n", SCAFFOLD)
 
@@ -266,7 +286,7 @@ class HardeningTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertRegex(SCAFFOLD, rf"- name: {name}\n    type: \w+\n    default: {default}\n")
         for step, condition in (("Regeln prüfen", "if ne(parameters.policyPath, '')"),
-                                ("Abgegebenes Projekt erkennen", "if parameters.handOver"),
+                                ("Abgegebenes Projekt erkennen", "if or(parameters.handOver, eq(parameters.mode, 'createProject'))"),
                                 ("Rechte im Zielprojekt abgeben", "if parameters.handOver"),
                                 ("Repo für den nächsten Lauf freigeben", "if and(parameters.permitRepository"),
                                 ("Ergebnis zusammenfassen", "if parameters.resultArtifact")):

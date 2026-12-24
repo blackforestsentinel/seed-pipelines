@@ -4,10 +4,13 @@ Vom Repo-Root: python3 -m unittest discover -s scripts -p "test_*.py"
 """
 
 import contextlib
+import datetime
+import hashlib
 import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -343,6 +346,14 @@ class FakeAz:
         self.unreadable = set(unreadable)
         self.calls = []
 
+    def condition(self, args, name):
+        """Wie Azure Storage: --if-match gilt genau diesem Stand."""
+        wanted = args[args.index("--if-match") + 1] if "--if-match" in args else None
+        return wanted is None or (name in self.blobs and wanted == self.etag(name))
+
+    def etag(self, name):
+        return f'"0x{hashlib.sha256(self.blobs[name].encode()).hexdigest()[:12]}"'
+
     def __call__(self, args):
         self.calls.append(args)
         value = lambda flag: args[args.index(flag) + 1]
@@ -359,8 +370,17 @@ class FakeAz:
         if action == "download":
             Path(value("--file")).write_text(self.blobs[value("--name")], encoding="utf-8")
             return subprocess.CompletedProcess(args, 0, "", "")
+        if action == "show":
+            return subprocess.CompletedProcess(args, 0, self.etag(value("--name")) + "\n", "")
+        if action == "delete":
+            if not self.condition(args, value("--name")):
+                return subprocess.CompletedProcess(args, 1, "", "ErrorCode:ConditionNotMet")
+            del self.blobs[value("--name")]
+            return subprocess.CompletedProcess(args, 0, "", "")
         if action == "upload":
             name = value("--name")
+            if not self.condition(args, name):
+                return subprocess.CompletedProcess(args, 1, "", "ErrorCode:ConditionNotMet")
             if self.race:
                 self.blobs[name] = self.race
             if name in self.blobs and "--overwrite" not in args:
@@ -518,6 +538,7 @@ class RunTest(unittest.TestCase):
 # --- create-project ----------------------------------------------------------------------------
 
 NEW = "n0000000-0000-0000-0000-000000000000"
+TOKEN = "0123456789abcdef" * 2
 
 
 def create_routes(exists=False, statuses=("inProgress", "succeeded"), member=False):
@@ -554,7 +575,7 @@ def create_routes(exists=False, statuses=("inProgress", "succeeded"), member=Fal
 
 
 def create_options(**overrides):
-    values = dict(project="Projekt-0099", name="kundenportal", requester_id=PERSON)
+    values = dict(project="Projekt-0099", name="kundenportal", requester_id=PERSON, token=TOKEN)
     values.update(overrides)
     return scaffold.CreateProjectOptions(**values)
 
@@ -601,7 +622,7 @@ class CreateProjectTest(unittest.TestCase):
 
     def test_vorhandenes_projekt_nur_pruefen(self):
         fake = FakeAzureDevOps(create_routes(exists=True))
-        result, out = self.create(fake)
+        result, out = self.create(fake, token="")
         self.assertEqual(result, 0)
         self.assertFalse([c for c in fake.calls if c[0] in ("POST", "PUT")])
         self.assertIn("gibt es schon", out)
@@ -2124,6 +2145,437 @@ class HandedOverTest(unittest.TestCase):
             quiet(scaffold.main, argv + [self.SINCE], lambda: FakeAzureDevOps({}))
 
 
+REQUESTER = "d1111111-1111-1111-1111-111111111111"
+OTHER_PERSON = "e1111111-1111-1111-1111-111111111111"
+
+
+class CreationWorld(FakeAzureDevOps):
+    """Azure DevOps und Registry über mehrere Läufe mit createProject; run spielt die Schritte aus
+    templates/scaffold.yml durch und reicht die Variablen weiter."""
+
+    def __init__(self, groups=()):
+        super().__init__({})
+        self.az = FakeAz(groups=groups)
+        self.projects, self.members = {}, {ADMINS: set(), CONTRIBS: set()}
+        self.finished, self.refuse, self.stop_after, self.hidden = True, set(), None, False
+        self.now = datetime.datetime(2027, 1, 10, 8, 0, 0)
+        self.builds, self.posts = 0, 0
+
+    def add_project(self, description="", admins=("aad.fremd",), project_id="f0000000-0000-0000-0000-000000000000"):
+        self.projects["projekt-0099"] = {"id": project_id, "name": "Projekt-0099", "description": description, "state": "wellFormed"}
+        self.members = {ADMINS: set(admins), CONTRIBS: set()}
+
+    def request(self, method, url, body=None, missing_ok=False):
+        self.calls.append((method, url, body))
+        self.attempts = 1
+        result = None if any(r[0] == method and r[1] in url for r in self.refuse) else self.answer(method, url.split("?")[0], url, body)
+        self.refusal = "" if result is not None else "400 abgelehnt"
+        if result is None and not missing_ok:
+            scaffold.fail(f"403 {method} {url}")
+        return result
+
+    def answer(self, method, path, url, body):
+        subjects = {REQUESTER: "aad.person", OTHER_PERSON: "aad.andere"}
+        if (method, path) == ("POST", f"{ORG}/_apis/projects"):
+            if body["name"].lower() in self.projects:
+                return None
+            self.posts += 1
+            self.add_project(body["description"], {MY_SUBJECT}, f"{self.posts:08d}-0000-0000-0000-000000000000")
+            return {"id": "op1"}
+        if "/_apis/projects/" in path:
+            wanted = path.rsplit("/", 1)[1].lower()
+            return None if self.hidden else next((dict(p) for n, p in self.projects.items() if wanted in (n, p["id"])), None)
+        if path.endswith("/_apis/operations/op1"):
+            return {"status": "succeeded" if self.finished else "inProgress"}
+        if path.endswith("/process/processes"):
+            return {"value": [{"id": "basic-id", "name": "Basic"}]}
+        if path.endswith("/serviceendpoint/endpoints"):
+            return {"value": [{"id": "e-github", "name": "github-example"}]}
+        if path.endswith("/_apis/connectionData"):
+            return {"authenticatedUser": {"id": SCAFFOLD_ID}}
+        if path == f"{VSSPS}/_apis/identities":
+            if f"identityIds={SCAFFOLD_ID}" in url:
+                return {"value": [{"descriptor": MY_DESCRIPTOR, "subjectDescriptor": MY_SUBJECT}]}
+            if "identityIds=" in url:
+                subject = next(s for p, s in subjects.items() if p in url)
+                return {"value": [{"descriptor": subject, "memberOf": [c for c, m in self.members.items() if subject in m]}]}
+            return {"value": [{"isContainer": True, "providerDisplayName": "[Projekt-0099]\\Contributors", "descriptor": CONTRIBS}]}
+        if "/graph/descriptors/" in path:
+            return {"value": subjects.get(path.rsplit("/", 1)[1], "scp.projekt")}
+        if path.endswith("/graph/groups"):
+            return {"value": [{"principalName": f"[Projekt-0099]\\{n}", "descriptor": d}
+                              for n, d in (("Project Administrators", ADMINS), ("Contributors", CONTRIBS))]}
+        if "/graph/memberships/" in path:
+            parts = path.split("/memberships/")[1].split("/")
+            if len(parts) == 1:
+                return {"value": [{"memberDescriptor": m} for m in sorted(self.members[parts[0]])]}
+            if method == "PUT":
+                self.members[parts[1]].add(parts[0])
+            return {"containerDescriptor": parts[1]} if parts[0] in self.members[parts[1]] else None
+        raise AssertionError((method, url))
+
+    def run(self, person=REQUESTER, project="Projekt-0099", dry_run=False, name="kundenportal"):
+        """Ein Lauf mit createProject. Liefert Variablen und Fehlertext (None: in Ordnung)."""
+        self.builds += 1
+        build, values, storage = str(self.builds), {}, scaffold.Storage(self.az, "st", "c")
+
+        def step(label, function, *args):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                saved = os.environ.get("TF_BUILD")
+                os.environ["TF_BUILD"] = "True"
+                try:
+                    function(*args)
+                finally:
+                    os.environ.pop("TF_BUILD") if saved is None else os.environ.update(TF_BUILD=saved)
+                    self.log = getattr(self, "log", "") + out.getvalue()
+                    values.update(re.findall(r"^##vso\[task\.setvariable variable=(\w+)(?:;issecret=true)?\](.*)$", out.getvalue(), re.M))
+            if self.stop_after == label:
+                raise KeyboardInterrupt
+
+        def reservation(**extra):
+            return reserve_options(name=name, mode="createProject", project_name=project, repository="", build_id=build, dry_run=dry_run,
+                                   token=values.get("seedCreationToken", ""), **extra)
+        token = lambda: values.get("seedCreationToken", "")
+        try:
+            step("state", scaffold.run_state, storage, name, project, "createProject", person, lambda: self.now)
+            step("check", scaffold.run_check, self, options(name=name, mode="createProject", ado_project=project, repository="", requester_id=person,
+                                                            creation_token=token()), CENTRAL, lambda seconds: None)
+            known = values["seedProjectId"] if values["seedProjectExists"] == "true" else ""
+            step("prepare", scaffold.run_prepare, reservation(project_id=known, requester_id=person), self.az, lambda: self.now)
+            step("create", scaffold.run_create_project, self, create_options(name=name, project=project, requester_id=person, token=token(),
+                                                                          dry_run=dry_run, timeout=6), lambda seconds: None)
+            if not dry_run:
+                step("reserve", scaffold.run_reserve, reservation(project_id=values["seedProjectId"], created=values["seedProjectCreated"] == "true"), self.az)
+            return values, None
+        except KeyboardInterrupt:
+            return values, "abgebrochen"
+        except scaffold.ScaffoldError as error:
+            if values.get("seedCreationRefused") == "true":
+                step("release", scaffold.run_release, storage, name, build, token())
+            return values, str(error)
+
+    @property
+    def entry(self):
+        return json.loads(self.az.blobs[REGISTRY]) if REGISTRY in self.az.blobs else None
+
+
+class RepeatedCreationTest(unittest.TestCase):
+    """createProject nach einem Abbruch: dieselbe Person führt es zu Ende, sonst niemand."""
+
+    def completed(self, world, values, error):
+        self.assertIsNone(error)
+        self.assertEqual((values["seedProjectCreated"], values["seedCreation"]), ("true", "done"))
+        entry = world.entry
+        self.assertEqual((entry["projectId"], entry["createdByScaffold"]), (world.projects["projekt-0099"]["id"], True))
+        self.assertFalse({"creation", "resumedBuildId"} & set(entry))
+        self.assertIn("aad.person", world.members[CONTRIBS])
+        self.assertEqual(world.posts, 1)
+        # new gibt die Rechte danach ab.
+        _, out = pipeline_output(scaffold.run_reserve, reserve_options(project_id=entry["projectId"], project_name="Projekt-0099"), world.az)
+        self.assertEqual(variables(out, "seedProjectCreated"), "true")
+
+    def untouched(self, world, before):
+        self.assertEqual((world.az.blobs, world.members), before)
+
+    def snapshot(self, world):
+        return dict(world.az.blobs), {k: set(v) for k, v in world.members.items()}
+
+    def test_ohne_abbruch(self):
+        world = CreationWorld()
+        self.completed(world, *world.run())
+        # Die Kennung steht nur in geheimen Variablen, sonst nirgends im Log.
+        token = re.search(r"Vorgang ([0-9a-f]{32})", world.projects["projekt-0099"]["description"])[1]
+        self.assertEqual({line for line in world.log.splitlines() if token in line},
+                         {f"##vso[task.setvariable variable=seedCreationToken;issecret=true]{token}"})
+
+    def test_zeitlimit_beim_anlegen(self):
+        world = CreationWorld()
+        world.finished = False
+        values, error = world.run()
+        self.assertIn("nicht fertig", error)
+        self.assertEqual((values["seedCreation"], values["seedCreationUntil"], world.entry.get("projectId")), ("open", "2027-01-17T08:00:00Z", None))
+        self.completed(world, *world.run())
+
+    def test_projekt_entsteht_noch(self):
+        world = CreationWorld()
+        world.finished = False
+        world.run()
+        world.projects["projekt-0099"].update(state="createPending", description="")
+        for hidden, expected in ((True, "abgelehnt"), (False, "noch nicht fertig")):
+            world.hidden = hidden
+            values, error = world.run()
+            with self.subTest(hidden=hidden):
+                self.assertIn(expected, error)
+                # Die Vormerkung des ersten Laufs bleibt trotz der Ablehnung.
+                self.assertEqual((values["seedCreation"], bool(world.entry["creation"])), ("open", True))
+        token = world.entry["creation"]["token"]
+        world.projects["projekt-0099"].update(state="wellFormed", description=scaffold.creation_description("kundenportal", token))
+        self.completed(world, *world.run())
+
+    def test_aufnahme_scheitert(self):
+        for by_hand in (False, True):
+            world = CreationWorld()
+            world.refuse = {("PUT", "/graph/memberships/")}
+            values, error = world.run()
+            with self.subTest(by_hand=by_hand):
+                self.assertIn("wiederholen; er macht hier weiter", error)
+                self.assertEqual(values["seedCreation"], "open")
+                if by_hand:
+                    world.members[CONTRIBS].add("aad.person")
+                else:
+                    world.refuse = set()
+                self.completed(world, *world.run())
+
+    def test_abbruch_nach_jedem_schritt(self):
+        for step in ("state", "check", "prepare", "create", "reserve"):
+            world = CreationWorld()
+            world.stop_after = step
+            self.assertEqual(world.run()[1], "abgebrochen")
+            world.stop_after = None
+            with self.subTest(step=step):
+                values, error = world.run()
+                if step == "reserve":
+                    # Schon fertig: Der Eintrag bleibt, wie er ist.
+                    self.assertIsNone(error)
+                    self.assertTrue(world.entry["createdByScaffold"])
+                else:
+                    self.completed(world, values, error)
+
+    def test_new_vor_dem_abschluss(self):
+        world = CreationWorld()
+        world.stop_after = "create"
+        world.run()
+        for mode in ("new", "migrate", "enableBranchPolicy"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(scaffold.ScaffoldError, "nicht zu Ende gelaufen"):
+                quiet(scaffold.run_reserve, reserve_options(mode=mode, project_id=world.projects["projekt-0099"]["id"]), world.az)
+
+    def test_dry_run_prueft_den_namen_ohne_zu_schreiben(self):
+        world = CreationWorld()
+        self.assertIsNone(world.run(dry_run=True)[1])
+        self.assertEqual((world.az.blobs, world.posts), ({}, 0))
+        taken = {"Resource Groups": CreationWorld(groups=["rg-kundenportal-dev"]), "Terraform-State": CreationWorld(), "Projekt-0007": CreationWorld()}
+        taken["Terraform-State"].az.blobs["kundenportal/dev.tfstate"] = "{}"
+        taken["Projekt-0007"].az.blobs[REGISTRY] = json.dumps({"projectId": "anders", "adoProject": "Projekt-0007"})
+        for part, world in taken.items():
+            for dry_run in (True, False):
+                with self.subTest(part=part, dry_run=dry_run):
+                    before = self.snapshot(world)
+                    self.assertIn(part, world.run(dry_run=dry_run)[1])
+                    # Auch im echten Lauf, bevor das Projekt entsteht.
+                    self.assertEqual((world.posts, world.projects), (0, {}))
+                    self.untouched(world, before)
+
+    def test_dry_run_waehrend_ein_lauf_offen_ist(self):
+        world = CreationWorld()
+        world.refuse = {("PUT", "/graph/memberships/")}
+        world.run()
+        before = self.snapshot(world)
+        values, error = world.run(dry_run=True)
+        self.assertEqual((error, values["seedCreation"]), (None, "open"))
+        self.untouched(world, before)
+
+    def test_ablehnung_gibt_den_namen_frei(self):
+        world = CreationWorld()
+        world.refuse = {("POST", "/_apis/projects")}
+        values, error = world.run()
+        self.assertIn("abgelehnt", error)
+        self.assertEqual((values["seedCreation"], world.az.blobs), ("released", {}))
+
+    def test_ablehnung_nach_unklarem_fehler_behaelt_den_namen(self):
+        world = CreationWorld()
+        original = world.request
+
+        def request(method, *args, **kwargs):
+            result = original(method, *args, **kwargs)
+            if method == "POST":
+                world.attempts = 2
+                world.refusal = "400 gibt es schon"
+                return None
+            return result
+        world.request = request
+        self.assertEqual(world.run()[0]["seedCreation"], "open")
+        world.request = original
+        self.completed(world, *world.run())
+
+    def test_release_nur_die_eigene_neue_vormerkung(self):
+        world = CreationWorld()
+        world.stop_after = "prepare"
+        world.run()
+        token, storage = world.entry["creation"]["token"], scaffold.Storage(world.az, "st", "c")
+        pending = world.az.blobs[REGISTRY]
+        resumed = json.dumps({**json.loads(pending), "resumedBuildId": "2"})
+        final = json.dumps({"projectId": TARGET, "buildId": "1"})
+        for blob, build, given in ((pending, "2", token), (pending, "1", "f" * 32), (pending, "1", ""), (resumed, "1", token), (final, "1", token)):
+            with self.subTest(blob=blob, build=build, given=given):
+                world.az.blobs[REGISTRY] = blob
+                quiet(scaffold.run_release, storage, "kundenportal", build, given)
+                self.assertEqual(world.az.blobs[REGISTRY], blob)
+        world.az.blobs[REGISTRY] = pending
+        quiet(scaffold.run_release, storage, "kundenportal", "1", token)
+        self.assertEqual(world.az.blobs, {})
+
+    def test_release_nach_der_uebernahme_durch_einen_zweiten_lauf(self):
+        world = self.interrupted("prepare")
+        token = world.entry["creation"]["token"]
+        world.stop_after = "prepare"
+        world.run()
+        # Der erste Lauf bekommt seine Ablehnung erst jetzt; der zweite legt das Projekt gerade an.
+        quiet(scaffold.run_release, scaffold.Storage(world.az, "st", "c"), "kundenportal", "1", token)
+        self.assertEqual(world.entry["resumedBuildId"], "2")
+        world.stop_after = None
+        self.completed(world, *world.run())
+
+    def blocked(self, world, expected, **run):
+        before, calls = self.snapshot(world), len(world.calls)
+        values, error = world.run(**run)
+        self.assertRegex(error, expected)
+        self.assertIn("Administration", error)
+        self.assertEqual(values["seedCreation"], "blocked")
+        self.assertNotEqual(values.get("seedProjectCreated"), "true")
+        self.assertFalse([c for c in world.calls[calls:] if c[0] != "GET"])
+        self.untouched(world, before)
+
+    def interrupted(self, step="create"):
+        world = CreationWorld()
+        world.stop_after = step
+        world.run()
+        world.stop_after = None
+        return world
+
+    def test_andere_person(self):
+        for step in ("prepare", "create"):
+            with self.subTest(step=step):
+                world = self.interrupted(step)
+                self.blocked(world, "anderen Person", person=OTHER_PERSON)
+                self.assertNotIn("aad.andere", world.members[CONTRIBS])
+                self.completed(world, *world.run())
+
+    def test_fremdes_projekt_gleichen_namens(self):
+        # Nach dem Abbruch gelöscht, umbenannt oder nie entstanden; jemand anderes legt den Namen an.
+        for description in ("", "Sentinel Seed: kundenportal, angelegt von seed-scaffold",
+                            scaffold.creation_description("kundenportal", "f" * 32)):
+            for admins in (("aad.fremd",), (MY_SUBJECT,)):
+                for member in (False, True):
+                    with self.subTest(description=description, admins=admins, member=member):
+                        world = self.interrupted("prepare")
+                        world.add_project(description, admins)
+                        if member:
+                            world.members[CONTRIBS].add("aad.person")
+                        self.blocked(world, "nicht erkennbar aus dem vorgemerkten Lauf")
+
+    def test_projekt_entsteht_zwischen_pruefung_und_anlegen(self):
+        world = CreationWorld()
+        prepare = scaffold.run_prepare
+        self.addCleanup(setattr, scaffold, "run_prepare", prepare)
+
+        def then_foreign(*args):
+            prepare(*args)
+            world.add_project()
+        scaffold.run_prepare = then_foreign
+        values, error = world.run()
+        self.assertIn("nicht erkennbar", error)
+        self.assertEqual((values["seedProjectCreated"], values["seedCreation"], world.members[CONTRIBS]), ("false", "blocked", set()))
+        self.assertNotIn("projectId", world.entry)
+
+    def test_uebernommenes_projekt(self):
+        for admins in ({MY_SUBJECT, "aad.leitung"}, {"aad.leitung"}, set()):
+            with self.subTest(admins=admins):
+                world = self.interrupted()
+                world.members[ADMINS] = admins
+                self.blocked(world, "andere Projektadministratoren")
+
+    def test_liegen_gebliebene_vormerkung(self):
+        for step in ("prepare", "create"):
+            with self.subTest(step=step):
+                world = self.interrupted(step)
+                world.now += datetime.timedelta(days=7)
+                self.blocked(world, "nach 7 Tagen")
+        world = self.interrupted()
+        world.now += datetime.timedelta(days=6, hours=23)
+        self.completed(world, *world.run())
+
+    def test_anderes_projekt(self):
+        self.blocked(self.interrupted(), "für das Azure-DevOps-Projekt Projekt-0099", project="Projekt-0100")
+
+    def test_unvollstaendige_vormerkung(self):
+        for change in ({"creation": {}}, {"creation": {"token": "", "requesterId": REQUESTER}}, {"creation": {"token": "x" * 32, "requesterId": REQUESTER}},
+                       {"created": "bald"}, {"created": None}, {"created": "2099-01-01T00:00:00Z"}):
+            with self.subTest(change=change):
+                world = self.interrupted()
+                world.az.blobs[REGISTRY] = json.dumps({**world.entry, **change})
+                self.blocked(world, "unvollständig")
+
+    def test_ohne_bekannte_person(self):
+        world = CreationWorld()
+        self.assertIn("nicht bekannt", world.run(person="$(Build.RequestedForId)")[1])
+        self.assertEqual((world.az.blobs, world.posts), ({}, 0))
+
+    def test_gleichzeitige_laeufe(self):
+        # Ein anderer Lauf ändert die Vormerkung zwischen Lesen und Schreiben.
+        world = self.interrupted()
+        fields = dict(mode="createProject", project_name="Projekt-0099", project_id="", requester_id=REQUESTER, build_id="2")
+        entry = world.entry
+        original = world.az.etag
+        world.az.etag = lambda name: '"0xalt"' if world.az.calls[-1][2] == "show" else original(name)
+        with self.assertRaisesRegex(scaffold.ScaffoldError, "gerade geändert"):
+            quiet(scaffold.run_prepare, reserve_options(**fields), world.az, lambda: world.now)
+        self.assertEqual(world.entry, entry)
+        final = {**fields, "project_id": world.projects["projekt-0099"]["id"], "created": True, "token": entry["creation"]["token"]}
+        with self.assertRaisesRegex(scaffold.ScaffoldError, "nicht zu Ende gelaufen"):
+            quiet(scaffold.run_reserve, reserve_options(**final), world.az)
+        self.assertEqual(world.entry, entry)
+
+    def test_eintrag_nur_mit_der_kennung(self):
+        world = self.interrupted()
+        for token in ("", "f" * 32):
+            with self.subTest(token=token), self.assertRaisesRegex(scaffold.ScaffoldError, "nicht zu Ende gelaufen"):
+                quiet(scaffold.run_reserve, reserve_options(mode="createProject", project_id=TARGET, created=True, token=token), world.az)
+
+    def test_ohne_vormerkung_kein_projekt(self):
+        fake = FakeAzureDevOps(create_routes())
+        for token in ("", "$(seedCreationToken)", "kurz"):
+            with self.subTest(token=token), self.assertRaisesRegex(scaffold.ScaffoldError, "Vormerkung des Namens fehlt"):
+                quiet(scaffold.run_create_project, fake, create_options(token=token), lambda s: None)
+        self.assertEqual({c[0] for c in fake.calls}, {"GET"})
+
+    def test_bisherige_eintraege_gelten_weiter(self):
+        # Vorhandenes Projekt, Person ist Mitglied: wie bisher, mit und ohne Eintrag.
+        for old in (None, {}, {"createdByScaffold": True}):
+            world = CreationWorld()
+            world.add_project()
+            world.members[CONTRIBS].add("aad.person")
+            if old is not None:
+                world.az.blobs[REGISTRY] = json.dumps({"projectId": world.projects["projekt-0099"]["id"], "adoProject": "Projekt-0099", **old})
+            before = world.entry
+            values, error = world.run()
+            with self.subTest(old=old):
+                self.assertEqual((error, values["seedProjectCreated"], values["seedCreation"]), (None, "true" if old else "false", "done"))
+                self.assertNotIn("creation", world.entry)
+                self.assertEqual(world.entry if before else world.entry.get("createdByScaffold"), before)
+
+    def test_beim_start_gesetzte_werte_bleiben_nicht_stehen(self):
+        az = FakeAz()
+        _, out = pipeline_output(scaffold.run_state, scaffold.Storage(az, "st", "c"), "kundenportal", "Projekt-0099", "createProject", REQUESTER)
+        for name in ("seedCreationToken;issecret=true", "seedCreation", "seedCreationUntil"):
+            self.assertIn(f"##vso[task.setvariable variable={name}]\n", out)
+        _, out = pipeline_output(scaffold.run_prepare, reserve_options(mode="createProject", project_id="", requester_id=REQUESTER, dry_run=True), az)
+        self.assertIn("##vso[task.setvariable variable=seedCreationToken;issecret=true]\n", out)
+        self.assertEqual(variables(out, "seedCreationRefused"), "false")
+        # Die übrigen Modi setzen keine dieser Variablen.
+        _, out = pipeline_output(scaffold.run_state, scaffold.Storage(az, "st", "c"), "kundenportal", "Projekt-0099")
+        self.assertNotIn("seedCreation", out)
+
+    def test_aufruf_von_prepare_und_release(self):
+        az = FakeAz()
+        common = ["--name", "kundenportal", "--storage-account", "st", "--container", "c", "--build-id", "7"]
+        argv = ["prepare", *common, "--ado-project", "Projekt-0099", "--environments-json", '["dev"]', "--requester-id", REQUESTER]
+        _, out = pipeline_output(scaffold.main, argv, None, az)
+        entry = json.loads(az.blobs[REGISTRY])
+        self.assertEqual((entry["adoProject"], entry["buildId"], entry["creation"]["requesterId"]), ("Projekt-0099", "7", REQUESTER))
+        quiet(scaffold.main, ["release", *common, "--token", entry["creation"]["token"]], None, az)
+        self.assertEqual(az.blobs, {})
+
+
 class CreatedMarkTest(unittest.TestCase):
     """createdByScaffold in der Registry entscheidet, ob hand-over ein Projekt anfasst."""
 
@@ -2148,7 +2600,8 @@ class CreatedMarkTest(unittest.TestCase):
     def test_create_project_meldet_nur_eigene_anlage(self):
         for exists, expected in ((False, "true"), (True, "false")):
             with self.subTest(exists=exists):
-                _, out = pipeline_output(scaffold.run_create_project, FakeAzureDevOps(create_routes(exists=exists)), create_options(), lambda s: None)
+                _, out = pipeline_output(scaffold.run_create_project, FakeAzureDevOps(create_routes(exists=exists)),
+                                         create_options(token="" if exists else TOKEN), lambda s: None)
                 self.assertEqual(variables(out, "seedProjectCreated"), expected)
 
 
@@ -2174,7 +2627,7 @@ class ResultTest(unittest.TestCase):
             "scaffoldVersion": None, "status": "Succeeded", "mode": "new", "dryRun": False, "name": "kundenportal",
             "project": {"id": TARGET, "name": "Projekt-0042"}, "repository": "kundenportal", "environments": ["dev", "prod"],
             "serviceConnections": ["sc-kundenportal-dev", "sc-kundenportal-prod"], "pipelineId": "12",
-            "firstRun": {"id": "5", "url": "https://dev.azure.com/org/x"}, "permit": None, "handOver": "done",
+            "firstRun": {"id": "5", "url": "https://dev.azure.com/org/x"}, "permit": None, "handOver": "done", "creation": None,
             "versions": {"seed-pipelines": "v0.26.0", "seed-template": "v0.23.0", "seed-terraform": "v0.22.0"}})
 
     def test_version_der_ausgefuehrten_kopie(self):
@@ -2199,6 +2652,14 @@ class ResultTest(unittest.TestCase):
             # Ein Ordner statt einer Datei: Lesefehler
             run["SEED_LOCK_FILE"] = work
             self.assertIsNone(version())
+
+    def test_abgebrochenes_create_project(self):
+        for state, until, expected in (("open", "2027-01-08T10:00:00Z", {"state": "open", "retryUntil": "2027-01-08T10:00:00Z"}),
+                                       ("done", "2027-01-08T10:00:00Z", {"state": "done", "retryUntil": None}),
+                                       ("blocked", "", {"state": "blocked", "retryUntil": None}), ("", "", None), ("$(seedCreation)", "", None)):
+            with self.subTest(state=state):
+                data = self.result(SEED_MODE="createProject", SEED_NAME="kundenportal", SEED_CREATION=state, SEED_CREATION_UNTIL=until)
+                self.assertEqual(data["creation"], expected)
 
     def test_offener_handgriff_nach_create_project(self):
         data = self.result(AGENT_JOBSTATUS="Succeeded", SEED_MODE="createProject", SEED_DRY_RUN="false", SEED_NAME="kundenportal",

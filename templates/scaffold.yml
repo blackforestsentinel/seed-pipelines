@@ -180,7 +180,7 @@ parameters:
     default: v0.22.0
   - name: pipelinesVersion
     type: string
-    default: v0.26.2
+    default: v0.26.3
   - name: terraformVersion
     type: string
     default: '1.17.3'
@@ -347,12 +347,14 @@ stages:
                   SEED_TEMPLATE_REF: ${{ parameters.templateRef }}
                   SEED_TERRAFORM_VERSION: ${{ parameters.terraformModuleVersion }}
 
-          # Ein abgegebenes Projekt erkennt der nächste Schritt an diesem Vermerk (nur lesend).
-          - ${{ if parameters.handOver }}:
+          # Ein abgegebenes Projekt und ein offenes createProject derselben Person erkennt der nächste
+          # Schritt an diesem Vermerk (nur lesend).
+          - ${{ if or(parameters.handOver, eq(parameters.mode, 'createProject')) }}:
               - task: AzureCLI@2
                 displayName: Abgegebenes Projekt erkennen
                 env:
                   SEED_NAME: ${{ parameters.name }}
+                  SEED_MODE: ${{ parameters.mode }}
                   SEED_ADO_PROJECT: ${{ coalesce(parameters.adoProject, variables['System.TeamProject']) }}
                   SEED_STORAGE_ACCOUNT: ${{ parameters.terraformState.storageAccount }}
                   SEED_CONTAINER: ${{ parameters.terraformState.container }}
@@ -363,8 +365,8 @@ stages:
                   inlineScript: |
                     set -euo pipefail
                     python3 "$(seedRoot)/scripts/scaffold/scaffold.py" state --name "$SEED_NAME" \
-                      --ado-project "$SEED_ADO_PROJECT" --storage-account "$SEED_STORAGE_ACCOUNT" \
-                      --container "$SEED_CONTAINER"
+                      --mode "$SEED_MODE" --ado-project "$SEED_ADO_PROJECT" \
+                      --storage-account "$SEED_STORAGE_ACCOUNT" --container "$SEED_CONTAINER"
 
           - bash: |
               set -euo pipefail
@@ -388,9 +390,37 @@ stages:
               SEED_ENVIRONMENT_TARGETS: ${{ convertToJson(parameters.environmentTargets) }}
               ${{ if parameters.handOver }}:
                 SEED_HANDED_OVER: $(seedHandedOver)
+              ${{ if eq(parameters.mode, 'createProject') }}:
+                SEED_CREATION_TOKEN: $(seedCreationToken)
 
           # --- createProject: Projekt anlegen (Weg J endet hier mit dem Hinweis) ------------------
           - ${{ if eq(parameters.mode, 'createProject') }}:
+              # Erst der Name, dann das Projekt: Ist er vergeben, entsteht nichts. Mit der Vormerkung
+              # führt eine Wiederholung derselben Person einen abgebrochenen Lauf zu Ende.
+              - task: AzureCLI@2
+                displayName: Namen vormerken
+                env:
+                  SEED_NAME: ${{ parameters.name }}
+                  SEED_ADO_PROJECT: ${{ parameters.adoProject }}
+                  SEED_PROJECT_EXISTS: $(seedProjectExists)
+                  SEED_PROJECT_ID: $(seedProjectId)
+                  SEED_ENVIRONMENTS: ${{ convertToJson(parameters.environments) }}
+                  SEED_ENVIRONMENT_TARGETS: ${{ convertToJson(parameters.environmentTargets) }}
+                  SEED_STORAGE_ACCOUNT: ${{ parameters.terraformState.storageAccount }}
+                  SEED_CONTAINER: ${{ parameters.terraformState.container }}
+                  SEED_DRY_RUN: ${{ lower(parameters.dryRun) }}
+                inputs:
+                  azureSubscription: ${{ coalesce(parameters.scaffoldServiceConnection, parameters.stateServiceConnection) }}
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    args=(--name "$SEED_NAME" --ado-project "$SEED_ADO_PROJECT"
+                          --environments-json "$SEED_ENVIRONMENTS" --environment-targets-json "$SEED_ENVIRONMENT_TARGETS"
+                          --storage-account "$SEED_STORAGE_ACCOUNT" --container "$SEED_CONTAINER")
+                    if [ "$SEED_PROJECT_EXISTS" = true ]; then args+=(--project-id "$SEED_PROJECT_ID"); fi
+                    if [ "$SEED_DRY_RUN" = true ]; then args+=(--dry-run); fi
+                    python3 "$(seedRoot)/scripts/scaffold/scaffold.py" prepare "${args[@]}"
               - bash: |
                   set -euo pipefail
                   args=(--ado-project "$SEED_ADO_PROJECT" --name "$SEED_NAME")
@@ -403,6 +433,24 @@ stages:
                   SEED_NAME: ${{ parameters.name }}
                   SEED_ADO_PROJECT: ${{ parameters.adoProject }}
                   SEED_DRY_RUN: ${{ lower(parameters.dryRun) }}
+                  SEED_CREATION_TOKEN: $(seedCreationToken)
+              - ${{ if not(parameters.dryRun) }}:
+                  - task: AzureCLI@2
+                    displayName: Vormerkung zurücknehmen (Anlegen abgelehnt)
+                    condition: and(failed(), eq(variables['seedCreationRefused'], 'true'))
+                    env:
+                      SEED_NAME: ${{ parameters.name }}
+                      SEED_STORAGE_ACCOUNT: ${{ parameters.terraformState.storageAccount }}
+                      SEED_CONTAINER: ${{ parameters.terraformState.container }}
+                      SEED_CREATION_TOKEN: $(seedCreationToken)
+                    inputs:
+                      azureSubscription: ${{ coalesce(parameters.scaffoldServiceConnection, parameters.stateServiceConnection) }}
+                      scriptType: bash
+                      scriptLocation: inlineScript
+                      inlineScript: |
+                        set -euo pipefail
+                        python3 "$(seedRoot)/scripts/scaffold/scaffold.py" release --name "$SEED_NAME" \
+                          --storage-account "$SEED_STORAGE_ACCOUNT" --container "$SEED_CONTAINER"
               - ${{ if and(parameters.permitRepository, eq(parameters.azureDevOpsAuth, 'jobToken'), not(parameters.dryRun)) }}:
                   - bash: |
                       set -euo pipefail
@@ -414,7 +462,7 @@ stages:
                       SEED_PROJECT_ID: $(seedProjectId)
                       SEED_REPOSITORY: $(seedRepository)
 
-          # Name in die Registry, für jeden Modus; im dryRun nur prüfen.
+          # Name in die Registry, für jeden Modus; im dryRun nur prüfen (createProject: oben, prepare).
           - ${{ if or(ne(parameters.mode, 'createProject'), not(parameters.dryRun)) }}:
               - task: AzureCLI@2
                 displayName: Namen prüfen und eintragen
@@ -430,6 +478,8 @@ stages:
                   SEED_CONTAINER: ${{ parameters.terraformState.container }}
                   SEED_DRY_RUN: ${{ lower(parameters.dryRun) }}
                   SEED_PROJECT_CREATED: $(seedProjectCreated)
+                  ${{ if eq(parameters.mode, 'createProject') }}:
+                    SEED_CREATION_TOKEN: $(seedCreationToken)
                 inputs:
                   azureSubscription: ${{ coalesce(parameters.scaffoldServiceConnection, parameters.stateServiceConnection) }}
                   scriptType: bash
@@ -813,6 +863,8 @@ stages:
                   SEED_FIRST_RUN_URL: $(seedFirstRunUrl)
                   SEED_PERMIT: $(seedPermit)
                   SEED_HAND_OVER: $(seedHandOver)
+                  SEED_CREATION: $(seedCreation)
+                  SEED_CREATION_UNTIL: $(seedCreationUntil)
                   SEED_PIPELINES_VERSION: ${{ parameters.pipelinesVersion }}
                   SEED_TEMPLATE_REF: ${{ parameters.templateRef }}
                   SEED_TERRAFORM_VERSION: ${{ parameters.terraformModuleVersion }}
