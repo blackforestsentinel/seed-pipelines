@@ -294,6 +294,12 @@ class HardeningTests(unittest.TestCase):
                 self.assertLess(policy, position(later))
         self.assertLess(position("displayName: Abgegebenes Projekt erkennen"), position("displayName: Zielprojekt, Person und Repo prüfen"))
 
+    def test_lock_datei_nur_mit_kopie_im_eigenen_repo(self):
+        step = SCAFFOLD[position("displayName: Ergebnis zusammenfassen"):position("displayName: Artefakt scaffold-result")]
+        self.assertIn("${{ if and(eq(parameters.scriptSource, 'self'), eq(parameters.scriptPath, 'seed')) }}:\n"
+                      "                    SEED_LOCK_FILE: $(Pipeline.Workspace)/self/seed.lock.json\n", step)
+        self.assertEqual(SCAFFOLD.count("SEED_LOCK_FILE"), 1)
+
     def test_abgabe_zuletzt_bei_new(self):
         hand_over = position("displayName: Rechte im Zielprojekt abgeben")
         self.assertLess(position("displayName: Pipeline berechtigen und ersten Lauf starten"), hand_over)

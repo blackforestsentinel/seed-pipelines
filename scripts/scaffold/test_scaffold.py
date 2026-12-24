@@ -1956,11 +1956,34 @@ class ResultTest(unittest.TestCase):
         self.assertRegex(data.pop("generatedAt"), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
         self.assertEqual(data, {
             "schema": 1, "operationId": "01JGABCDEFGHJKMNPQRSTVWXYZ", "buildId": "3024", "commit": "d" * 40, "policyCommit": None,
-            "status": "Succeeded", "mode": "new", "dryRun": False, "name": "kundenportal",
+            "scaffoldVersion": None, "status": "Succeeded", "mode": "new", "dryRun": False, "name": "kundenportal",
             "project": {"id": TARGET, "name": "Projekt-0042"}, "repository": "kundenportal", "environments": ["dev", "prod"],
             "serviceConnections": ["sc-kundenportal-dev", "sc-kundenportal-prod"], "pipelineId": "12",
             "firstRun": {"id": "5", "url": "https://dev.azure.com/org/x"}, "permit": None, "handOver": "done",
             "versions": {"seed-pipelines": "v0.26.0", "seed-template": "v0.23.0", "seed-terraform": "v0.22.0"}})
+
+    def test_version_der_ausgefuehrten_kopie(self):
+        with tempfile.TemporaryDirectory() as work:
+            lock = Path(work, "seed.lock.json")
+            run = {"SEED_NAME": "kundenportal", "SEED_PIPELINES_VERSION": "v1.1.0", "SEED_LOCK_FILE": str(lock)}
+
+            def version():
+                data = self.result(**run)
+                # Die Version für neue Projekte ist eine andere Angabe.
+                self.assertEqual((data["schema"], data["versions"]["seed-pipelines"]), (1, "v1.1.0"))
+                return data["scaffoldVersion"]
+            self.assertIsNone(version())
+            lock.write_text(json.dumps({"tag": "v1.2.3", "commit": "a" * 40}), encoding="utf-8")
+            self.assertEqual(version(), "v1.2.3")
+            for text in ("", "{kaputt", "[]", "null", "{}", '{"tag": null}', '{"tag": 1}', '{"tag": "main"}', '{"tag": "v1.2.3\\n"}', '{"tag": ["v1.2.3"]}'):
+                with self.subTest(text=text):
+                    lock.write_text(text, encoding="utf-8")
+                    self.assertIsNone(version())
+            lock.write_bytes(b"\xff\xfe\x00")
+            self.assertIsNone(version())
+            # Ein Ordner statt einer Datei: Lesefehler
+            run["SEED_LOCK_FILE"] = work
+            self.assertIsNone(version())
 
     def test_offener_handgriff_nach_create_project(self):
         data = self.result(AGENT_JOBSTATUS="Succeeded", SEED_MODE="createProject", SEED_DRY_RUN="false", SEED_NAME="kundenportal",
