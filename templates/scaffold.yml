@@ -47,6 +47,11 @@
 #
 # Eingaben der startenden Person (name, adoProject, repository, Listen) und environmentTargets
 # erreichen Skripte nur über die Umgebung, nie als Text im Skript.
+#
+# Für ein gehärtetes Scaffold (README, Gehärtetes Scaffold), alles aus, solange die zentrale
+# Pipeline-Datei es nicht einschaltet: scriptSource self (Templates und Skripte aus dem Scaffold-Repo
+# selbst), policyPath (Regeln von main), handOver (Rechte nach new abgeben), permitRepository,
+# resultArtifact und operationId.
 
 parameters:
   - name: name
@@ -189,6 +194,40 @@ parameters:
   - name: pool
     type: string
     default: ''
+  # Woher die Skripte kommen: seed ist die Repository-Ressource seed (seed-pipelines an einem Tag),
+  # self das Repo der Pipeline, das eine geprüfte Kopie von seed-pipelines im Ordner scriptPath
+  # enthält (scripts/scaffold/vendor.py). Mit self muss die Pipeline-Datei auch das Template von dort
+  # einbinden (extends: template: seed/templates/scaffold.yml); die Ressource seed entfällt.
+  - name: scriptSource
+    type: string
+    default: seed
+    values: [seed, self]
+  - name: scriptPath
+    type: string
+    default: seed
+  # Pfad der Regeldatei im Scaffold-Repo, etwa policy.json. Das Scaffold liest sie vom aktuellen main
+  # und lehnt lockerere Eingaben ab. Leer: keine Regeln.
+  - name: policyPath
+    type: string
+    default: ''
+  # Nach new die Rechte des Scaffolds im Zielprojekt abgeben, wenn es das Projekt selbst angelegt hat;
+  # die startende Person wird Projektadministrator, sofern projectAdministrators niemanden nennt.
+  - name: handOver
+    type: boolean
+    default: false
+  # createProject: diese Pipeline gleich für das Repo des neuen Projekts freigeben (Permit).
+  - name: permitRepository
+    type: boolean
+    default: false
+  # Zusammenfassung des Laufs als Artefakt scaffold-result (scaffold-result.json).
+  - name: resultArtifact
+    type: boolean
+    default: false
+  # Kennung des Vorgangs (ULID) von einem Programm, das den Lauf startet und ihn daran wiederfindet;
+  # steht auch in scaffold-result.json. Ohne Einfluss auf das, was das Scaffold tut.
+  - name: operationId
+    type: string
+    default: ''
 
 stages:
   - stage: scaffold
@@ -208,6 +247,12 @@ stages:
             name: ${{ parameters.pool }}
         workspace:
           clean: all
+        # Ordner mit scripts/ und onboarding/ aus seed-pipelines
+        variables:
+          ${{ if eq(parameters.scriptSource, 'self') }}:
+            seedRoot: $(Pipeline.Workspace)/self/${{ parameters.scriptPath }}
+          ${{ else }}:
+            seedRoot: $(Pipeline.Workspace)/seed
         steps:
           # --- 1. Prüfen, vor allem anderen, damit kein halbes Projekt entsteht -----------------
           # Den Namen gibt die startende Person ein. Skripte bekommen ihn nur über die Umgebung,
@@ -241,8 +286,25 @@ stages:
                   exit 1
                 displayName: Features prüfen
 
-          - checkout: seed
-            path: seed
+          - ${{ if ne(parameters.operationId, '') }}:
+              - bash: |
+                  if [[ ! "$SEED_OPERATION_ID" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]]; then
+                    echo "##vso[task.logissue type=error]operationId: eine ULID (26 Zeichen, Großbuchstaben und Ziffern) oder leer."
+                    exit 1
+                  fi
+                  echo "Vorgang $SEED_OPERATION_ID"
+                displayName: Vorgangskennung prüfen
+                env:
+                  SEED_OPERATION_ID: ${{ parameters.operationId }}
+
+          - ${{ if eq(parameters.scriptSource, 'self') }}:
+              - checkout: self
+                path: self
+                fetchDepth: 1
+                displayName: Scaffold-Repo auschecken (Skripte)
+          - ${{ else }}:
+              - checkout: seed
+                path: seed
 
           # Diese Referenz gibt dem Job-Token Zugriff auf das Repo im Zielprojekt (Protect access to
           # repositories), ohne es auszuchecken: Inhalt und Token liegen nie gemeinsam auf dem Agent,
@@ -261,9 +323,52 @@ stages:
               azureDevOpsAuth: ${{ parameters.azureDevOpsAuth }}
               serviceConnection: ${{ coalesce(parameters.scaffoldServiceConnection, parameters.stateServiceConnection) }}
 
+          # Regeln vor allem anderen: Sie gelten für jeden Modus und auch für dryRun.
+          - ${{ if ne(parameters.policyPath, '') }}:
+              - bash: |
+                  set -euo pipefail
+                  python3 "$(seedRoot)/scripts/scaffold/scaffold.py" policy \
+                    --path "$SEED_POLICY_PATH" --ado-project "$SEED_ADO_PROJECT" \
+                    --approvers-json "$SEED_APPROVERS" --approver-groups-json "$SEED_APPROVER_GROUPS" \
+                    --requester-can-approve "$SEED_REQUESTER_CAN_APPROVE" --min-reviewers "$SEED_MIN_REVIEWERS" \
+                    --pipelines-version "$SEED_PIPELINES_VERSION" --template-version "$SEED_TEMPLATE_REF" \
+                    --terraform-version "$SEED_TERRAFORM_VERSION"
+                displayName: Regeln prüfen
+                env:
+                  # Das Job-Token liest das eigene Repo in jedem Modus der Anmeldung.
+                  SEED_AZDO_TOKEN: $(System.AccessToken)
+                  SEED_POLICY_PATH: ${{ parameters.policyPath }}
+                  SEED_ADO_PROJECT: ${{ coalesce(parameters.adoProject, variables['System.TeamProject']) }}
+                  SEED_APPROVERS: ${{ convertToJson(parameters.approvers) }}
+                  SEED_APPROVER_GROUPS: ${{ convertToJson(parameters.approverGroups) }}
+                  SEED_REQUESTER_CAN_APPROVE: ${{ lower(parameters.requesterCanApprove) }}
+                  SEED_MIN_REVIEWERS: ${{ parameters.minReviewers }}
+                  SEED_PIPELINES_VERSION: ${{ parameters.pipelinesVersion }}
+                  SEED_TEMPLATE_REF: ${{ parameters.templateRef }}
+                  SEED_TERRAFORM_VERSION: ${{ parameters.terraformModuleVersion }}
+
+          # Ein abgegebenes Projekt erkennt der nächste Schritt an diesem Vermerk (nur lesend).
+          - ${{ if parameters.handOver }}:
+              - task: AzureCLI@2
+                displayName: Abgegebenes Projekt erkennen
+                env:
+                  SEED_NAME: ${{ parameters.name }}
+                  SEED_ADO_PROJECT: ${{ coalesce(parameters.adoProject, variables['System.TeamProject']) }}
+                  SEED_STORAGE_ACCOUNT: ${{ parameters.terraformState.storageAccount }}
+                  SEED_CONTAINER: ${{ parameters.terraformState.container }}
+                inputs:
+                  azureSubscription: ${{ coalesce(parameters.scaffoldServiceConnection, parameters.stateServiceConnection) }}
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    python3 "$(seedRoot)/scripts/scaffold/scaffold.py" state --name "$SEED_NAME" \
+                      --ado-project "$SEED_ADO_PROJECT" --storage-account "$SEED_STORAGE_ACCOUNT" \
+                      --container "$SEED_CONTAINER"
+
           - bash: |
               set -euo pipefail
-              python3 "$(Pipeline.Workspace)/seed/scripts/scaffold/scaffold.py" check \
+              python3 "$(seedRoot)/scripts/scaffold/scaffold.py" check \
                 --name "$SEED_NAME" --mode "$SEED_MODE" --ado-project "$SEED_ADO_PROJECT" \
                 --repository "$SEED_REPOSITORY" --allowed-projects "$SEED_ALLOWED_PROJECTS" \
                 --member-group "$SEED_MEMBER_GROUP" --connection "$SEED_GITHUB_CONNECTION" \
@@ -281,6 +386,8 @@ stages:
               SEED_GITHUB_CONNECTION: ${{ parameters.githubConnection }}
               SEED_ENVIRONMENTS: ${{ convertToJson(parameters.environments) }}
               SEED_ENVIRONMENT_TARGETS: ${{ convertToJson(parameters.environmentTargets) }}
+              ${{ if parameters.handOver }}:
+                SEED_HANDED_OVER: $(seedHandedOver)
 
           # --- createProject: Projekt anlegen (Weg J endet hier mit dem Hinweis) ------------------
           - ${{ if eq(parameters.mode, 'createProject') }}:
@@ -288,7 +395,7 @@ stages:
                   set -euo pipefail
                   args=(--ado-project "$SEED_ADO_PROJECT" --name "$SEED_NAME")
                   if [ "$SEED_DRY_RUN" = true ]; then args+=(--dry-run); fi
-                  python3 "$(Pipeline.Workspace)/seed/scripts/scaffold/scaffold.py" create-project "${args[@]}"
+                  python3 "$(seedRoot)/scripts/scaffold/scaffold.py" create-project "${args[@]}"
                 displayName: Azure-DevOps-Projekt anlegen
                 env:
                   SEED_AZDO_TOKEN: $(seedAzdoToken)
@@ -296,6 +403,16 @@ stages:
                   SEED_NAME: ${{ parameters.name }}
                   SEED_ADO_PROJECT: ${{ parameters.adoProject }}
                   SEED_DRY_RUN: ${{ lower(parameters.dryRun) }}
+              - ${{ if and(parameters.permitRepository, eq(parameters.azureDevOpsAuth, 'jobToken'), not(parameters.dryRun)) }}:
+                  - bash: |
+                      set -euo pipefail
+                      python3 "$(seedRoot)/scripts/scaffold/scaffold.py" permit \
+                        --project-id "$SEED_PROJECT_ID" --repository "$SEED_REPOSITORY"
+                    displayName: Repo für den nächsten Lauf freigeben
+                    env:
+                      SEED_AZDO_TOKEN: $(seedAzdoToken)
+                      SEED_PROJECT_ID: $(seedProjectId)
+                      SEED_REPOSITORY: $(seedRepository)
 
           # Name in die Registry, für jeden Modus; im dryRun nur prüfen.
           - ${{ if or(ne(parameters.mode, 'createProject'), not(parameters.dryRun)) }}:
@@ -312,6 +429,7 @@ stages:
                   SEED_STORAGE_ACCOUNT: ${{ parameters.terraformState.storageAccount }}
                   SEED_CONTAINER: ${{ parameters.terraformState.container }}
                   SEED_DRY_RUN: ${{ lower(parameters.dryRun) }}
+                  SEED_PROJECT_CREATED: $(seedProjectCreated)
                 inputs:
                   azureSubscription: ${{ coalesce(parameters.scaffoldServiceConnection, parameters.stateServiceConnection) }}
                   scriptType: bash
@@ -323,7 +441,7 @@ stages:
                           --environments-json "$SEED_ENVIRONMENTS" --environment-targets-json "$SEED_ENVIRONMENT_TARGETS"
                           --storage-account "$SEED_STORAGE_ACCOUNT" --container "$SEED_CONTAINER")
                     if [ "$SEED_DRY_RUN" = true ]; then args+=(--dry-run); fi
-                    python3 "$(Pipeline.Workspace)/seed/scripts/scaffold/scaffold.py" reserve "${args[@]}"
+                    python3 "$(seedRoot)/scripts/scaffold/scaffold.py" reserve "${args[@]}"
 
           # --- new (und createProject mit servicePrincipal) --------------------------------------
           - ${{ if or(eq(parameters.mode, 'new'), and(eq(parameters.mode, 'createProject'), eq(parameters.azureDevOpsAuth, 'servicePrincipal'), not(parameters.dryRun))) }}:
@@ -353,7 +471,7 @@ stages:
                           --state-resource-group "$SEED_STATE_RESOURCE_GROUP"
                           --storage-account "$SEED_STORAGE_ACCOUNT" --container "$SEED_CONTAINER")
                     if [ "$SEED_DRY_RUN" = true ]; then args+=(--dry-run); fi
-                    python3 "$(Pipeline.Workspace)/seed/scripts/scaffold/scaffold.py" identity "${args[@]}"
+                    python3 "$(seedRoot)/scripts/scaffold/scaffold.py" identity "${args[@]}"
 
               # 3. seed-template am Tag als ein Commit nach main
               - bash: |
@@ -361,7 +479,7 @@ stages:
                   args=(--project-id "$SEED_PROJECT_ID" --repository "$SEED_REPOSITORY"
                         --template-url "$SEED_TEMPLATE_URL" --template-ref "$SEED_TEMPLATE_REF")
                   if [ "$SEED_DRY_RUN" = true ]; then args+=(--dry-run); fi
-                  python3 "$(Pipeline.Workspace)/seed/scripts/scaffold/scaffold.py" fill "${args[@]}"
+                  python3 "$(seedRoot)/scripts/scaffold/scaffold.py" fill "${args[@]}"
                 displayName: seed-template ins Repo
                 env:
                   SEED_AZDO_TOKEN: $(seedAzdoToken)
@@ -380,7 +498,7 @@ stages:
               - ${{ if not(parameters.dryRun) }}:
                   - bash: |
                       set -euo pipefail
-                      python3 "$(Pipeline.Workspace)/seed/scripts/scaffold/scaffold.py" share \
+                      python3 "$(seedRoot)/scripts/scaffold/scaffold.py" share \
                         --project-id "$SEED_PROJECT_ID" --connection "$SEED_GITHUB_CONNECTION"
                     displayName: GitHub-Service-Connection ins Zielprojekt teilen
                     env:
@@ -467,14 +585,14 @@ stages:
                       scriptLocation: inlineScript
                       inlineScript: |
                         set -euo pipefail
-                        python3 "$(Pipeline.Workspace)/seed/scripts/scaffold/scaffold.py" identity federate \
+                        python3 "$(seedRoot)/scripts/scaffold/scaffold.py" identity federate \
                           --name "$SEED_NAME" --identity-resource-group "$SEED_IDENTITY_RESOURCE_GROUP" \
                           --environments-json "$SEED_ENVIRONMENTS" --federation-json "$SEED_FEDERATION"
 
                   # 5. Inhalt prüfen, bevor die Pipeline die Service Connection bekommt
                   - bash: |
                       set -euo pipefail
-                      python3 "$(Pipeline.Workspace)/seed/scripts/scaffold/scaffold.py" verify \
+                      python3 "$(seedRoot)/scripts/scaffold/scaffold.py" verify \
                         --project-id "$SEED_PROJECT_ID" --repository "$SEED_REPOSITORY" --commit "$SEED_SCAFFOLD_COMMIT"
                     displayName: main prüfen
                     env:
@@ -491,7 +609,7 @@ stages:
                             --name "$SEED_NAME" --environments-json "$SEED_ENVIRONMENTS"
                             --authorize "$SEED_GITHUB_CONNECTION")
                       if [ "$SEED_START" != true ]; then args+=(--no-start); fi
-                      python3 "$(Pipeline.Workspace)/seed/scripts/scaffold/scaffold.py" run "${args[@]}"
+                      python3 "$(seedRoot)/scripts/scaffold/scaffold.py" run "${args[@]}"
                       if [ "$SEED_START" = true ]; then
                         echo "##vso[task.logissue type=warning]Der erste Lauf wartet auf die Freigabe der Infrastruktur."
                       fi
@@ -504,6 +622,35 @@ stages:
                       SEED_PIPELINE_ID: $(pipelineId)
                       SEED_GITHUB_CONNECTION: ${{ parameters.githubConnection }}
                       SEED_START: ${{ lower(parameters.startFirstRun) }}
+
+                  # 7. Rechte im Zielprojekt abgeben, als Letztes: Danach kann das Scaffold hier nichts
+                  # mehr ändern. Bleibt etwas stehen, scheitert der Lauf und nennt es.
+                  - ${{ if parameters.handOver }}:
+                      - bash: |
+                          set -euo pipefail
+                          python3 "$(seedRoot)/scripts/scaffold/scaffold.py" hand-over --project-id "$SEED_PROJECT_ID"
+                        displayName: Rechte im Zielprojekt abgeben
+                        env:
+                          SEED_AZDO_TOKEN: $(seedAzdoToken)
+                          SEED_PROJECT_ID: $(seedProjectId)
+                          SEED_PROJECT_CREATED: $(seedProjectCreated)
+                      - task: AzureCLI@2
+                        displayName: Abgabe festhalten
+                        condition: and(not(canceled()), in(variables['seedHandOver'], 'done', 'partial'))
+                        env:
+                          SEED_NAME: ${{ parameters.name }}
+                          SEED_PROJECT_ID: $(seedProjectId)
+                          SEED_STORAGE_ACCOUNT: ${{ parameters.terraformState.storageAccount }}
+                          SEED_CONTAINER: ${{ parameters.terraformState.container }}
+                        inputs:
+                          azureSubscription: ${{ coalesce(parameters.scaffoldServiceConnection, parameters.stateServiceConnection) }}
+                          scriptType: bash
+                          scriptLocation: inlineScript
+                          inlineScript: |
+                            set -euo pipefail
+                            python3 "$(seedRoot)/scripts/scaffold/scaffold.py" mark --name "$SEED_NAME" \
+                              --project-id "$SEED_PROJECT_ID" --storage-account "$SEED_STORAGE_ACCOUNT" \
+                              --container "$SEED_CONTAINER"
 
           # --- migrate und enableBranchPolicy: wie onboarding/Initialize-SeedProject.ps1 -----------
           - ${{ if in(parameters.mode, 'migrate', 'enableBranchPolicy') }}:
@@ -532,11 +679,11 @@ stages:
                           --state-resource-group "$SEED_STATE_RESOURCE_GROUP"
                           --storage-account "$SEED_STORAGE_ACCOUNT" --container "$SEED_CONTAINER")
                     if [ "$SEED_DRY_RUN" = true ]; then args+=(--dry-run); fi
-                    python3 "$(Pipeline.Workspace)/seed/scripts/scaffold/scaffold.py" identity "${args[@]}"
+                    python3 "$(seedRoot)/scripts/scaffold/scaffold.py" identity "${args[@]}"
               - ${{ if not(parameters.dryRun) }}:
                   - bash: |
                       set -euo pipefail
-                      python3 "$(Pipeline.Workspace)/seed/scripts/scaffold/scaffold.py" share \
+                      python3 "$(seedRoot)/scripts/scaffold/scaffold.py" share \
                         --project-id "$SEED_PROJECT_ID" --connection "$SEED_GITHUB_CONNECTION"
                     displayName: GitHub-Service-Connection ins Zielprojekt teilen
                     env:
@@ -549,7 +696,7 @@ stages:
                   # azure-pipelines.yml des Projekts.
                   - bash: |
                       set -euo pipefail
-                      python3 "$(Pipeline.Workspace)/seed/scripts/scaffold/scaffold.py" connection \
+                      python3 "$(seedRoot)/scripts/scaffold/scaffold.py" connection \
                         --project-id "$SEED_PROJECT_ID" --name "$SEED_NAME" --tenant-id "$SEED_TENANT_ID" \
                         --environments-json "$SEED_ENVIRONMENTS" --identities-json "$SEED_ENVIRONMENT_IDENTITIES" \
                         --default-branch "$SEED_DEFAULT_BRANCH" --pipelines-version "$SEED_PIPELINES_VERSION"
@@ -576,7 +723,7 @@ stages:
                       scriptLocation: inlineScript
                       inlineScript: |
                         set -euo pipefail
-                        python3 "$(Pipeline.Workspace)/seed/scripts/scaffold/scaffold.py" identity federate \
+                        python3 "$(seedRoot)/scripts/scaffold/scaffold.py" identity federate \
                           --name "$SEED_NAME" --identity-resource-group "$SEED_IDENTITY_RESOURCE_GROUP" \
                           --environments-json "$SEED_ENVIRONMENTS" --federation-json "$SEED_FEDERATION"
               - pwsh: |
@@ -606,7 +753,7 @@ stages:
                   if ($env:SEED_REQUESTER_CAN_APPROVE -eq 'true') { $arguments.RequesterCanApprove = $true }
                   if ($env:SEED_MODE -eq 'enableBranchPolicy') { $arguments.EnableBranchPolicy = $true }
                   if ($env:SEED_DRY_RUN -eq 'true') { $arguments.DryRun = $true }
-                  & "$(Pipeline.Workspace)/seed/onboarding/Initialize-SeedProject.ps1" @arguments
+                  & "$(seedRoot)/onboarding/Initialize-SeedProject.ps1" @arguments
                 displayName: Projekt einrichten (${{ parameters.mode }})
                 env:
                   SEED_AZDO_TOKEN: $(seedAzdoToken)
@@ -624,3 +771,46 @@ stages:
                   SEED_REQUESTER_CAN_APPROVE: ${{ lower(parameters.requesterCanApprove) }}
                   SEED_PROJECT_POOL: ${{ parameters.projectPool }}
                   SEED_DRY_RUN: ${{ lower(parameters.dryRun) }}
+
+          # --- Ergebnis für Programme, auch nach einem Fehler ---------------------------------------
+          # Der Name eines Artefakts lässt sich je Lauf nur einmal vergeben; ein erneuter Versuch heißt
+          # deshalb scaffold-result-<Stage-Versuch>-<Job-Versuch>. Es gilt das jüngste generatedAt.
+          - ${{ if parameters.resultArtifact }}:
+              - bash: |
+                  set -euo pipefail
+                  python3 "$(seedRoot)/scripts/scaffold/scaffold.py" result \
+                    --output "$(Agent.TempDirectory)/scaffold-result/scaffold-result.json"
+                  name=scaffold-result
+                  if [ "$SEED_ATTEMPT" != 1-1 ]; then
+                    name="scaffold-result-$SEED_ATTEMPT"
+                  fi
+                  echo "##vso[task.setvariable variable=seedResultArtifact]$name"
+                displayName: Ergebnis zusammenfassen
+                condition: succeededOrFailed()
+                continueOnError: true
+                env:
+                  SEED_ATTEMPT: $(System.StageAttempt)-$(System.JobAttempt)
+                  SEED_OPERATION_ID: ${{ parameters.operationId }}
+                  SEED_POLICY_COMMIT: $(seedPolicyCommit)
+                  SEED_MODE: ${{ parameters.mode }}
+                  SEED_DRY_RUN: ${{ lower(parameters.dryRun) }}
+                  SEED_NAME: ${{ parameters.name }}
+                  SEED_ENVIRONMENTS: ${{ convertToJson(parameters.environments) }}
+                  SEED_ADO_PROJECT: ${{ coalesce(parameters.adoProject, variables['System.TeamProject']) }}
+                  SEED_PROJECT_ID: $(seedProjectId)
+                  SEED_PROJECT_NAME: $(seedProjectName)
+                  SEED_REPOSITORY: $(seedRepository)
+                  SEED_PIPELINE_ID: $(pipelineId)
+                  SEED_FIRST_RUN_ID: $(seedFirstRunId)
+                  SEED_FIRST_RUN_URL: $(seedFirstRunUrl)
+                  SEED_PERMIT: $(seedPermit)
+                  SEED_HAND_OVER: $(seedHandOver)
+                  SEED_PIPELINES_VERSION: ${{ parameters.pipelinesVersion }}
+                  SEED_TEMPLATE_REF: ${{ parameters.templateRef }}
+                  SEED_TERRAFORM_VERSION: ${{ parameters.terraformModuleVersion }}
+              - publish: $(Agent.TempDirectory)/scaffold-result
+                artifact: $(seedResultArtifact)
+                displayName: Artefakt scaffold-result
+                condition: and(succeededOrFailed(), ne(variables['seedResultArtifact'], ''))
+                continueOnError: true
+                timeoutInMinutes: 5

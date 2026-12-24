@@ -893,6 +893,89 @@ Ohne `environmentTargets` entsteht dasselbe, nur alles in der Subscription des S
 
 Die Ressourcen eines Projekts in einer neuen Subscription brauchen dort registrierte Ressourcenanbieter; die Identität einer Umgebung darf sie nicht registrieren (nur Rechte auf ihrer Resource Group). seed-template registriert `Microsoft.Logic` und `Microsoft.EventGrid` über den Provider; in einer frischen Subscription gegebenenfalls einmal von Hand registrieren (`az provider register --namespace <Anbieter> --subscription <id>`).
 
+### Gehärtetes Scaffold
+
+Wer die Parameter dieses Abschnitts nicht setzt, behält das bisherige Verhalten. Sie gehören fest in die Pipeline-Datei des Scaffold-Repos unter `extends.parameters`, nicht in dessen Startparameter; nur `operationId` gibt der Start mit.
+
+```yaml
+# seed-scaffold/<datei>.yml, ohne resources.repositories
+extends:
+  template: seed/templates/scaffold.yml           # Kopie im selben Repo, ohne @
+  parameters:
+    scriptSource: self                            # Skripte ebenfalls von dort
+    policyPath: policy.json                       # Regeln, gelesen von main
+    handOver: true                                # Rechte nach new abgeben
+    permitRepository: true                        # createProject: Permit für das neue Repo
+    resultArtifact: true                          # Artefakt scaffold-result
+    operationId: ${{ trim(parameters.operationId) }}
+    # … übrige Parameter wie in scaffold/central-pipelines.yml
+```
+
+#### Template und Skripte im Scaffold-Repo
+
+Mit `scriptSource: self` kommt alles, was ein Lauf ausführt, aus dem Scaffold-Repo und damit durch dessen Branch-Policy. Das Repo enthält unter `seed/` eine unveränderte Kopie eines Releases von seed-pipelines. Sie entsteht nur mit [`scripts/scaffold/vendor.py`](scripts/scaffold/vendor.py):
+
+```bash
+# beim ersten Mal aus einem Checkout von seed-pipelines daneben, im Repo seed-scaffold
+python3 ../seed-pipelines/scripts/scaffold/vendor.py update --ref v0.26.0
+# danach mit der Kopie selbst
+python3 seed/scripts/scaffold/vendor.py update --ref v0.27.0
+# im Review: Branch gegen seed.lock.json und gegen den Tag auf GitHub
+python3 seed/scripts/scaffold/vendor.py verify --remote --at origin/<branch>
+```
+
+`update` ersetzt `seed/` durch genau den Inhalt des Tags und hält Repo, Tag, Commit und Git-Tree in `seed.lock.json` fest. `verify` vergleicht den Tree: Eine geänderte, fehlende oder zusätzliche Datei fällt auf, mit `--remote` auch eine angepasste `seed.lock.json` und ein verschobener Tag. Für das Review am besten das Skript aus einem eigenen Checkout von seed-pipelines nehmen, nicht das aus dem geprüften Branch.
+
+An der Service Connection des Scaffolds bleibt die Branch-Prüfung, erlaubt ist dann nur noch `refs/heads/main`. Die Prüfung „Required template“ entfällt: Sie bezieht sich auf ein Template in einem anderen Repo. Ihre Aufgabe übernehmen die Branch-Policy des Scaffold-Repos und die Pipeline-Berechtigung der Service Connection.
+
+#### Regeldatei
+
+`policyPath` nennt eine JSON-Datei im Scaffold-Repo. Jeder Lauf liest sie vom **aktuellen `main`**, auch wenn er selbst auf einem anderen Commit läuft, und bricht als Erstes ab, wenn seine Eingaben lockerer sind; strengere sind erlaubt. Fehlt die Datei, ist sie ungültig oder enthält sie eine unbekannte Regel, läuft nichts.
+
+```json
+{
+  "schema": 1,
+  "versions": {
+    "seed-pipelines": { "default": "v0.26.0", "allowed": ["v0.25.0"], "expiring": { "v0.24.0": "2027-03-31" } },
+    "seed-template": { "default": "v0.23.0" },
+    "seed-terraform": { "default": "v0.22.0" }
+  },
+  "rules": {
+    "approvals": { "required": 1, "requesterCanApprove": true },
+    "pullRequests": { "minReviewers": 0, "creatorVoteCounts": true }
+  },
+  "projects": {
+    "Beispielprojekt": { "rules": { "pullRequests": { "minReviewers": 1 } } }
+  }
+}
+```
+
+- **`versions`:** `pipelinesVersion`, `templateRef` und `terraformModuleVersion` müssen `default` sein, in `allowed` stehen oder in `expiring` mit einem letzten Tag, der noch nicht vorbei ist (UTC).
+- **`approvals.required`:** ab 1 braucht der Lauf `approvers` oder `approverGroups`. Mehr als 1 lehnt das Scaffold ab, weil es je Environment genau eine Freigabe einrichtet.
+- **`approvals.requesterCanApprove: false`** und **`pullRequests.minReviewers`** begrenzen die gleichnamigen Parameter. `creatorVoteCounts` begrenzt nichts: Das Scaffold zählt die eigene Stimme nie. Mit `minReviewers: 1` braucht ein Pull Request deshalb immer eine zweite Person.
+- **`projects`** überschreibt einzelne Regeln für ein Azure-DevOps-Projekt, in beide Richtungen.
+- Weitere Schlüssel auf der obersten Ebene ignoriert das Scaffold.
+
+#### Rechteabgabe
+
+Mit `handOver: true` gibt das Scaffold am Ende von `new` seine Rechte in einem Azure-DevOps-Projekt ab, das es **selbst angelegt** hat (`createProject`; Vermerk `createdByScaffold` in der Registry). In allen anderen Projekten ändert es nichts: Dort hat ein Projektadmin die Rechte vergeben und nimmt sie auch zurück. Projekte, die vor der Umstellung entstanden sind, haben den Vermerk nicht.
+
+1. Nennt `projectAdministrators` niemanden, wird die startende Person Projektadministrator. Erst wenn ein anderer Projektadministrator zu sehen ist, geht es weiter.
+2. Die Rolle Administrator an den Environments geht an die Gruppe *Project Administrators*.
+3. Eigene Rollen an Environments und Service Connections, Mitgliedschaften (Team) und eigene Einträge in den Zugriffslisten (Pipeline, Repo, Team, Bereiche) entfallen.
+4. Ist die startende Person Projektadministrator, verlässt sie `Contributors`: Die Verbote dieser Gruppe am Repo gingen sonst vor.
+5. Das Scaffold sieht nach, was geblieben ist, und verlässt zuletzt *Project Administrators*.
+
+Scheitert Schritt 1 oder 2, ist nichts abgegeben, und der Lauf lässt sich wiederholen. Bleibt danach etwas übrig, scheitert der Lauf und nennt jeden Eintrag; das Projekt ist dann fertig eingerichtet, und ein Projektadmin entfernt den Rest unter Project settings (Permissions, bei Service Connections und Environments unter Security).
+
+Die Registry hält die Abgabe fest (`handedOver`). Ein weiterer Lauf gegen das Projekt endet mit dieser Auskunft, bevor er etwas ändert. Soll das Scaffold dort noch einmal arbeiten, etwa für eine weitere Umgebung, schaltet ein Projektadmin es mit dem [Opt-in](#vorhandene-projekte-opt-in-mit-einem-klick) frei und nimmt es danach selbst wieder heraus.
+
+#### Permit, Ergebnis und Vorgangskennung
+
+- **`permitRepository`** erteilt im Lauf mit `createProject` die Freigabe des neuen Repos für diese Pipeline (Weg J, Schritt 4). Gelingt das nicht, steht es im Log, und es bleibt beim Klick.
+- **`resultArtifact`** veröffentlicht `scaffold-result.json` als Artefakt `scaffold-result`, auch nach einem Fehler: Status, Modus, Projekt, Repo, Pipeline, Service Connections, erster Lauf, Versionen und der Commit der Regeldatei; keine Personen, keine Geheimnisse. Nach einem erneuten Versuch gibt es ein weiteres Artefakt `scaffold-result-<Stage-Versuch>-<Job-Versuch>`; es gilt das jüngste `generatedAt`. `permit` ist `granted`, `manual` oder `null`, `handOver` `done`, `partial`, `skipped` oder `null` (nicht versucht).
+- **`operationId`** ist eine ULID, mit der ein Programm den von ihm gestarteten Lauf wiederfindet. Auf das Scaffold hat sie keinen Einfluss.
+
 ### Umstieg von v0.19.0
 
 - **PAT-Modus entfällt.** `azureDevOpsAuth: pat` bricht mit einem Hinweis ab; der Standard ist jetzt `jobToken`. Ein PAT im Scaffold war für jede Person lesbar, die die Pipeline ändern kann. `Initialize-SeedTenant.ps1` ohne `-CentralScaffold` legt kein `seed-scaffold` mehr an. Wer bisher `seed-scaffold` mit PAT im eigenen Projekt nutzt, richtet das zentrale Scaffold ein (das eigene Projekt kann Zielprojekt sein) und löscht die geheime Variable `SeedScaffoldPat`.
@@ -1087,6 +1170,8 @@ Neue Projekte bekommen die Versionen, die hier als Standard stehen. Vor jedem Ta
 - die Beispiele in dieser README.
 
 Danach in jedem bestehenden `seed-scaffold`-Repo `ref` und `pipelinesVersion` in `azure-pipelines.yml` nachziehen und in seed-template den `ref` in `azure-pipelines.yml`. Für `seed-tenant` erst `Initialize-SeedIntune.ps1` mit dem neuen Tag ausführen, dann `ref` per Pull Request anheben (siehe Intune).
+
+Ein [gehärtetes Scaffold](#gehärtetes-scaffold) hat keinen `ref`: dort `vendor.py update --ref <tag>` ausführen, den Tag in der Regeldatei freigeben und `pipelinesVersion` anheben, alles in einem Pull Request.
 
 Die Prüfung „Required template“ an den Deployment-Service-Connections kennt nur die Tags, die sie nennt. Vor dem Merge jedes Pull Requests, der ein Projekt oder `seed-scaffold` auf den neuen Tag hebt, den Tag dort ergänzen: `Initialize-SeedTenant.ps1` mit der neuen `-SeedPipelinesVersion` (mit `-CentralScaffold` auch an `sc-seed-scaffold`) bzw. `Initialize-SeedProject.ps1` mit `-RequiredTemplateRefs <alt>,<neu>` (siehe [Versionswechsel mit Required template](#tenant-onboarding)). Sonst scheitert der erste Lauf auf `main` an der Prüfung. Alte Tags danach mit `-RequiredTemplateRefs <neu>` entfernen. An `sc-seed-scaffold` nennt die Prüfung nach dem Lauf den neuen Tag und die Tags, die `seed-scaffold` auf `main` noch einbindet, nicht mehr genutzte entfernt er; nach dem Merge in `seed-scaffold` das Onboarding deshalb noch einmal ausführen, dann steht dort nur der neue Tag.
 
