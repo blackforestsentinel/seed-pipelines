@@ -87,7 +87,7 @@ class OrderTests(unittest.TestCase):
         self.assertNotIn("SeedScaffoldPat", SCAFFOLD)
 
     def test_versionen(self):
-        for name, version in (("terraformModuleVersion", "v0.22.0"), ("pipelinesVersion", "v0.26.1"), ("templateRef", "v0.23.0")):
+        for name, version in (("terraformModuleVersion", "v0.22.0"), ("pipelinesVersion", "v0.26.2"), ("templateRef", "v0.23.0")):
             with self.subTest(name=name):
                 self.assertIn(f"  - name: {name}\n    type: string\n    default: {version}\n", SCAFFOLD)
 
@@ -307,6 +307,16 @@ class HardeningTests(unittest.TestCase):
         # Danach nur noch der Vermerk in der Registry, auch wenn etwas übrig blieb.
         self.assertEqual(re.findall(r"displayName: (.+)", rest), ["Rechte im Zielprojekt abgeben", "Abgabe festhalten"])
         self.assertIn("in(variables['seedHandOver'], 'done', 'partial')", rest)
+
+    def test_abgabe_kennt_die_werte_des_laufs(self):
+        end = position("displayName: Rechte im Zielprojekt abgeben")
+        step = SCAFFOLD[SCAFFOLD.rfind("- bash: |", 0, end):position("displayName: Abgabe festhalten")]
+        for option, variable, value in (("name", "SEED_NAME", "parameters.name"),
+                                        ("environments-json", "SEED_ENVIRONMENTS", "convertToJson(parameters.environments)"),
+                                        ("project-administrators-json", "SEED_PROJECT_ADMINISTRATORS", "convertToJson(parameters.projectAdministrators)")):
+            with self.subTest(option=option):
+                self.assertIn(f'--{option} "${variable}"', step)
+                self.assertIn(f"{variable}: ${{{{ {value} }}}}\n", step)
 
     @unittest.skipUnless(shutil.which("bash"), "ohne bash")
     def test_vorgangskennung(self):

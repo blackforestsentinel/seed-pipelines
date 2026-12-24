@@ -98,6 +98,18 @@ def quiet(function, *args):
     return result, out.getvalue()
 
 
+def late(answer, reads, before=None):
+    """Eine Antwort, die Azure DevOps erst beim reads-ten Lesen danach zeigt; vorher before. None: nie."""
+    seen = []
+
+    def read(url, body):
+        seen.append(url)
+        if reads is None or len(seen) <= reads:
+            return before(url, body) if callable(before) else before
+        return answer(url, body) if callable(answer) else answer
+    return read
+
+
 class CheckTest(unittest.TestCase):
     def check(self, routes, **overrides):
         return quiet(scaffold.run_check, FakeAzureDevOps(routes), options(**overrides), CENTRAL)
@@ -297,6 +309,24 @@ class ShareTest(unittest.TestCase):
                                           "projectReference": {"id": TARGET, "name": "Projekt-0042"}}])
         self.assertIn("sc-seed: schon geteilt", out)
 
+    def test_geteilte_kommt_nach(self):
+        for reads in (3, None):
+            routes = base_routes()
+            routes[("GET", f"{ORG}/{TARGET}/_apis/serviceendpoint/endpoints")] = late(
+                {"value": [{"id": "e-github", "name": "github-example"}]}, reads, {"value": []})
+            routes[("PATCH", f"{ORG}/_apis/serviceendpoint/endpoints/*")] = {}
+            fake, slept = FakeAzureDevOps(routes), []
+            with self.subTest(reads=reads):
+                if reads:
+                    # Das erste Lesen liegt vor dem Teilen.
+                    self.assertEqual(quiet(scaffold.run_share, fake, CENTRAL, TARGET, ["github-example"], slept.append)[0], 0)
+                    self.assertEqual(len(slept), 2)
+                else:
+                    with self.assertRaisesRegex(scaffold.ScaffoldError, "nach dem Teilen"):
+                        quiet(scaffold.run_share, fake, CENTRAL, TARGET, ["github-example"], slept.append)
+                    self.assertEqual(sum(slept), 60)
+                self.assertEqual(sum(c[0] == "PATCH" for c in fake.calls), 1)
+
     def test_eigenes_projekt(self):
         fake = FakeAzureDevOps({})
         result, _ = quiet(scaffold.run_share, fake, CENTRAL, CENTRAL, ["sc-seed"])
@@ -471,10 +501,18 @@ class RunTest(unittest.TestCase):
         patched = [u.split("/endpoint/")[1].split("?")[0] for m, u, _ in fake.calls if m == "PATCH"]
         self.assertEqual(patched, ["e-dev", "e-prod", "e-github"])
 
+    def test_neue_service_connection_kommt_nach(self):
+        slept = []
+        fake = FakeAzureDevOps({
+            ("GET", f"{ORG}/{TARGET}/_apis/serviceendpoint/endpoints"): late(endpoints({"id": "e-sc", "name": "sc-kundenportal"}), 2, {"value": []}),
+            ("PATCH", f"{ORG}/{TARGET}/_apis/pipelines/pipelinePermissions/endpoint/e-sc"): {}})
+        self.assertEqual(quiet(scaffold.run_first_run, fake, TARGET, "12", ["sc-kundenportal"], False, slept.append)[0], 0)
+        self.assertEqual(slept, [2, 3])
+
     def test_fehlende_service_connection(self):
         fake = FakeAzureDevOps({("GET", f"{ORG}/{TARGET}/_apis/serviceendpoint/endpoints"): endpoints()})
         with self.assertRaisesRegex(scaffold.ScaffoldError, "sc-kundenportal fehlt"):
-            quiet(scaffold.run_first_run, fake, TARGET, "12", ["sc-kundenportal"])
+            quiet(scaffold.run_first_run, fake, TARGET, "12", ["sc-kundenportal"], True, lambda seconds: None)
 
 
 # --- create-project ----------------------------------------------------------------------------
@@ -539,6 +577,27 @@ class CreateProjectTest(unittest.TestCase):
         self.assertIn("Initialize", out)
         self.assertIn("mode new und adoProject Projekt-0099", out)
         self.assertIn("/Projekt-0099/_git/Projekt-0099", out)
+
+    def test_neues_projekt_kommt_nach(self):
+        # Projekt und Gruppen zeigt Azure DevOps nach der fertigen Operation erst später.
+        project, groups, scope = (("GET", f"{ORG}/_apis/projects/Projekt-0099"), ("GET", f"{VSSPS}/_apis/graph/groups"),
+                                  ("GET", f"{VSSPS}/_apis/graph/descriptors/{NEW}"))
+        for key, before in ((project, None), (groups, {"value": []}), (groups, None), (scope, None)):
+            routes = create_routes()
+            answer = routes.get(key) or {"value": "scp.projekt"}
+            # Vor dem Anlegen liest der Lauf das Projekt einmal.
+            routes = {key: late(answer, 3 if key == project else 2, before), **{k: v for k, v in routes.items() if k != key}}
+            fake = FakeAzureDevOps(routes)
+            with self.subTest(key=key, before=before):
+                _, out = pipeline_output(scaffold.run_create_project, fake, create_options(), lambda seconds: None)
+                self.assertEqual(variables(out, "seedProjectCreated"), "true")
+                self.assertEqual((sum(c[0] == "POST" for c in fake.calls), sum(c[0] == "PUT" for c in fake.calls)), (1, 1))
+
+    def test_neues_projekt_bleibt_unsichtbar(self):
+        routes = create_routes()
+        routes[("GET", f"{ORG}/_apis/projects/Projekt-0099")] = None
+        with self.assertRaisesRegex(scaffold.ScaffoldError, "nach dem Anlegen nicht zu sehen"):
+            self.create(FakeAzureDevOps(routes))
 
     def test_vorhandenes_projekt_nur_pruefen(self):
         fake = FakeAzureDevOps(create_routes(exists=True))
@@ -771,8 +830,11 @@ def verify_routes(head, pushes, commits):
 
 
 class VerifyTest(unittest.TestCase):
+    def setUp(self):
+        self.slept = []
+
     def verify(self, routes, commit=SCAFFOLD):
-        return quiet(scaffold.run_verify, FakeAzureDevOps(routes), TARGET, "kundenportal", commit)
+        return quiet(scaffold.run_verify, FakeAzureDevOps(routes), TARGET, "kundenportal", commit, 20, self.slept.append)
 
     def test_nur_scaffold_commit(self):
         result, out = self.verify(verify_routes(SCAFFOLD, [push(1, INIT, SCAFFOLD)], {}))
@@ -808,6 +870,27 @@ class VerifyTest(unittest.TestCase):
         routes = verify_routes(TF1, [push(1, INIT, SCAFFOLD)], {TF1: ([SCAFFOLD], ["/project.yaml"])})
         with self.assertRaisesRegex(scaffold.ScaffoldError, "nicht nachvollziehbar"):
             self.verify(routes)
+
+    def test_liste_der_pushes_kommt_nach(self):
+        routes = verify_routes(TF1, [], {TF1: ([SCAFFOLD], ["/project.yaml"])})
+        first = push(1, INIT, SCAFFOLD)
+        key = ("GET", f"{ORG}/{TARGET}/_apis/git/repositories/r1/pushes")
+        routes[key] = late({"value": [push(2, SCAFFOLD, TF1), first]}, 2, {"value": [first]})
+        result, out = self.verify(routes)
+        self.assertEqual((result, len(self.slept)), (0, 2))
+        self.assertIn("1 Commit(s) von Terraform", out)
+
+    def test_alter_stand_von_main_verdeckt_keinen_push(self):
+        # main zeigt noch den Scaffold-Commit, die Liste kennt schon einen weiteren Push.
+        pushes = [push(2, SCAFFOLD, TF1, by="erika"), push(1, INIT, SCAFFOLD)]
+        for reads in (1, None):
+            routes = verify_routes(TF1, pushes, {TF1: ([SCAFFOLD], ["/project.yaml"])})
+            key = ("GET", f"{ORG}/{TARGET}/_apis/git/repositories/r1/refs")
+            routes[key] = late(routes[key], reads, {"value": [{"name": "refs/heads/main", "objectId": SCAFFOLD}]})
+            with self.subTest(reads=reads), self.assertRaisesRegex(
+                    scaffold.ScaffoldError, "nicht vom Scaffold" if reads else "passen nicht zusammen"):
+                self.verify(routes)
+        self.assertLessEqual(sum(self.slept), 62)
 
     def test_ungueltiger_commit(self):
         with self.assertRaisesRegex(scaffold.ScaffoldError, "ungültig"):
@@ -1135,6 +1218,18 @@ class IdentityTest(unittest.TestCase):
         result, _ = self.identity(az)
         self.assertEqual((result, len(az.assignments)), (0, 8))
 
+    def test_neue_identitaet_bekommt_ihre_tags_auch_spaeter(self):
+        # Ohne Tags gälte sie im nächsten Lauf als fremd.
+        az, missing = FakeAzure(), [1, 1]
+
+        def run(args):
+            if args[:2] == ["resource", "tag"] and missing:
+                missing.pop()
+                return completed(args, 3, err="(ResourceNotFound) The Resource was not found.")
+            return az(args)
+        self.assertEqual(self.identity(run)[0], 0)
+        self.assertEqual({i["tags"]["seed:project"] for i in az.identities.values()}, {"kundenportal"})
+
     def test_ohne_onboarding(self):
         az = FakeAzure(lock_role=False)
         with self.assertRaisesRegex(scaffold.ScaffoldError, "Initialize-SeedTenant"):
@@ -1280,6 +1375,18 @@ class ConnectionTest(unittest.TestCase):
         # migrate schreibt keine Dateien: der Ausschnitt für azure-pipelines.yml im Log
         self.assertIn("    serviceConnection: sc-kundenportal-dev\n", out)
         self.assertIn("      - name: prod\n          serviceConnection: sc-kundenportal-prod\n", out)
+
+    def test_neue_service_connection_kommt_nach(self):
+        # Erst fehlt sie, dann fehlen noch Issuer und Subject.
+        state = []
+        routes = connection_routes(state, [])
+        key = ("GET", f"{ORG}/{TARGET}/_apis/serviceendpoint/endpoints")
+        bare = lambda url, body: {"value": [{**e, "authorization": {"parameters": {}}} for e in state]}
+        routes[key] = late(late(routes[key], 1, bare), 2, {"value": []})
+        slept = []
+        _, out = pipeline_output(scaffold.run_connection, FakeAzureDevOps(routes), connection_options(environments=["dev"]), slept.append)
+        self.assertEqual(json.loads(variables(out, "seedFederation"))["dev"], {"issuer": ISSUER, "subject": f"{SUBJECT}/sc-kundenportal-dev"})
+        self.assertEqual((len(slept), len(state)), (2, 1))
 
     def test_neuer_tag_kommt_dazu(self):
         state, checks = [], []
@@ -1439,8 +1546,9 @@ class PermitTest(unittest.TestCase):
     URL = f"{ORG}/{CENTRAL}/_apis/pipelines/pipelinePermissions/repository/{TARGET}.r1"
 
     def permit(self, routes):
+        self.slept = []
         self.fake = FakeAzureDevOps({("GET", f"{ORG}/{TARGET}/_apis/git/repositories/kundenportal"): {"id": "r1"}, **routes})
-        result, out = pipeline_output(scaffold.run_permit, self.fake, CENTRAL, TARGET, "kundenportal", "65")
+        result, out = pipeline_output(scaffold.run_permit, self.fake, CENTRAL, TARGET, "kundenportal", "65", self.slept.append)
         self.assertEqual(result, 0)
         self.assertNotIn("type=error", out)
         return variables(out, "seedPermit"), out
@@ -1464,6 +1572,16 @@ class PermitTest(unittest.TestCase):
                 self.assertEqual(len(warnings), 1)
                 self.assertIn("View, Permit", warnings[0])
                 self.assertIn("mode new", warnings[0])
+
+    def test_freigabe_kommt_nach(self):
+        granted, out = self.permit({("PATCH", self.URL): {}, ("GET", self.URL): late(
+            {"pipelines": [{"id": 65, "authorized": True}]}, 2, {"pipelines": []})})
+        self.assertEqual((granted, self.slept), ("granted", [2, 3]))
+        self.assertNotIn("type=warning", out)
+
+    def test_abgelehnt_wartet_nicht(self):
+        self.assertEqual(self.permit({})[0], "manual")
+        self.assertEqual(self.slept, [])
 
     def test_unsichtbares_repo_nennt_den_grund(self):
         _, out = self.permit({("GET", f"{ORG}/{TARGET}/_apis/git/repositories/kundenportal"): None})
@@ -1573,7 +1691,7 @@ class FakeOrganization(scaffold.AzureDevOps):
         if path.endswith("/distributedtask/environments"):
             return {"value": [{"id": i, "name": n} for i, n in self.environments.items()]}
         if path.endswith("/serviceendpoint/endpoints"):
-            return {"value": [{"id": e} for e in self.endpoints[path.split("/")[4]]]}
+            return {"value": [{"id": e, "name": e.replace("e-", "sc-kundenportal-", 1)} for e in self.endpoints[path.split("/")[4]]]}
         if path.endswith("/wit/classificationnodes"):
             return {"value": [{"structureType": s, "identifier": s} for s in ("area", "iteration")]}
         raise AssertionError((method, url))
@@ -1611,14 +1729,14 @@ class FakeOrganization(scaffold.AzureDevOps):
 
 
 class HandOverTest(unittest.TestCase):
-    def hand_over(self, org, created=True, requester=PERSON):
+    def hand_over(self, org, created=True, requester=PERSON, **values):
         """Ausgabe und Fehlertext (None: in Ordnung). Pausen zählt slept, ohne zu warten."""
         self.slept = []
         with contextlib.redirect_stdout(io.StringIO()) as out:
             saved = os.environ.get("TF_BUILD")
             os.environ["TF_BUILD"] = "True"
             try:
-                self.assertEqual(scaffold.run_hand_over(org, CENTRAL, TARGET, requester, created, self.slept.append), 0)
+                self.assertEqual(scaffold.run_hand_over(org, CENTRAL, TARGET, requester, created, self.slept.append, **values), 0)
                 error = None
             except scaffold.ScaffoldError as caught:
                 error = str(caught)
@@ -1678,6 +1796,103 @@ class HandOverTest(unittest.TestCase):
         self.assertIn("kundenportal-dev: Project Administrators ist dort", error)
         self.assertIsNone(variables(out, "seedHandOver"))
         self.assertFalse([c for c in org.log if c[0] in ("PATCH", "DELETE")])
+
+    RUN = {"name": "kundenportal", "environments": ["dev"]}
+
+    def late_read(self, part, reads, before):
+        """GETs mit part im Pfad zeigen erst nach reads Antworten den neuen Stand; None: nie."""
+        class Late(FakeOrganization):
+            seen = 0
+
+            def answer(self, method, url, body):
+                current = super().answer(method, url, body)
+                if method == "GET" and part in url and (reads is None or self.seen < reads):
+                    self.seen += 1
+                    return before(current)
+                return current
+        return Late()
+
+    def nothing_given(self, org):
+        self.assertFalse([c for c in org.log if c[0] in ("PATCH", "DELETE")])
+        self.assertIn(MY_SUBJECT, org.members[ADMINS])
+
+    def test_rolle_kommt_nach(self):
+        class Late(FakeOrganization):
+            old = 0
+
+            def role(self, method, path, body):
+                current = super().role(method, path, body)
+                if method == "PUT":
+                    self.old = 3
+                elif method == "GET" and self.old:
+                    self.old -= 1
+                    return {"value": [a for a in current["value"] if a["identity"]["id"] != ADMINS_ID]}
+                return current
+        for values in ({}, self.RUN):
+            org = Late()
+            out, error = self.hand_over(org, **values)
+            with self.subTest(values=values):
+                self.assertIsNone(error)
+                self.assertEqual((variables(out, "seedHandOver"), len(self.slept)), ("done", 2))
+                self.assertEqual((sum(c[0] == "PUT" and "/securityroles/" in c[1] for c in org.log), org.aces), (2, org.keep))
+
+    def test_rolle_bleibt_aus(self):
+        class Lost(FakeOrganization):
+            def role(self, method, path, body):
+                return super().role("GET" if method == "PUT" else method, path, body)
+        org = Lost()
+        out, error = self.hand_over(org)
+        self.assertEqual(error.count("nicht Administrator"), 2)
+        self.assertEqual(sum(self.slept), 60)
+        self.assertIsNone(variables(out, "seedHandOver"))
+        self.nothing_given(org)
+
+    def test_eigene_rolle_am_neuen_environment_noch_nicht_zu_sehen(self):
+        # Ohne die Werte des Laufs bliebe das Environment ohne Administrator, und der Lauf wäre grün.
+        org = self.late_read("/securityroles/", 2, lambda current: {"value": []})
+        self.assertIsNone(self.hand_over(org, **self.RUN)[1])
+        self.assertEqual(set(org.group_roles), {f"Environments/{TARGET}/{i}" for i in (1, 2)})
+
+    def test_neue_environments_und_service_connections_kommen_nach(self):
+        for part, label in ((f"/{TARGET}/_apis/distributedtask/environments", "Environment kundenportal-dev, kundenportal-dev-app"),
+                            (f"/{TARGET}/_apis/serviceendpoint/endpoints", "Service Connection sc-kundenportal-dev")):
+            with self.subTest(part=part):
+                org = self.late_read(part, 2, lambda current: {"value": []})
+                self.assertIsNone(self.hand_over(org, **self.RUN)[1])
+                self.assertEqual((self.slept, org.aces, len(org.group_roles)), ([2, 3], org.keep, 2))
+                org = self.late_read(part, None, lambda current: {"value": []})
+                out, error = self.hand_over(org, **self.RUN)
+                self.assertIn(f"{label} nicht zu sehen", error)
+                self.assertIsNone(variables(out, "seedHandOver"))
+                self.nothing_given(org)
+
+    def test_genannte_projektadmins_kommen_nach(self):
+        # Die startende Person wird nicht Projektadministrator, nur weil die genannten noch fehlen.
+        def leitung(reads):
+            org = self.late_read(f"/memberships/{ADMINS}?", reads, lambda current: {"value": [{"memberDescriptor": MY_SUBJECT}]})
+            org.members[ADMINS].add("aad.leitung")
+            return org
+        named = {"project_administrators": ["leitung@example.org"]}
+        org = leitung(2)
+        self.assertIsNone(self.hand_over(org, **named)[1])
+        self.assertEqual((org.members[ADMINS], self.slept), ({"aad.leitung"}, [2, 3]))
+        org = leitung(None)
+        self.assertIn("projectAdministrators ist niemand", self.hand_over(org, **named)[1])
+        self.assertNotIn("aad.person", org.members[ADMINS])
+        self.nothing_given(org)
+
+    def test_aufruf_mit_den_werten_des_laufs(self):
+        seen = {}
+        original = scaffold.run_hand_over
+        self.addCleanup(setattr, scaffold, "run_hand_over", original)
+        scaffold.run_hand_over = lambda *args, **values: seen.update(values) or 0
+        saved = os.environ.get("SYSTEM_TEAMPROJECTID")
+        self.addCleanup(lambda: os.environ.pop("SYSTEM_TEAMPROJECTID", None) if saved is None else os.environ.update(SYSTEM_TEAMPROJECTID=saved))
+        os.environ["SYSTEM_TEAMPROJECTID"] = CENTRAL
+        argv = ["hand-over", "--project-id", TARGET, "--name", "kundenportal", "--environments-json", '["dev"]',
+                "--project-administrators-json", '["leitung@example.org"]']
+        self.assertEqual(scaffold.main(argv, lambda: FakeAzureDevOps({})), 0)
+        self.assertEqual(seen, {**self.RUN, "project_administrators": ["leitung@example.org"]})
 
     def test_vorhandener_projektadmin_die_person_bekommt_keine_rechte(self):
         org = FakeOrganization(administrators=(MY_SUBJECT, "aad.leitung"))
