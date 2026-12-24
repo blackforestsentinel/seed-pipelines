@@ -1446,8 +1446,9 @@ class PermitTest(unittest.TestCase):
         return variables(out, "seedPermit"), out
 
     def test_erteilt(self):
-        granted, _ = self.permit({("PATCH", self.URL): {}, ("GET", self.URL): {"pipelines": [{"id": 65, "authorized": True}]}})
+        granted, out = self.permit({("PATCH", self.URL): {}, ("GET", self.URL): {"pipelines": [{"id": 65, "authorized": True}]}})
         self.assertEqual(granted, "granted")
+        self.assertNotIn("type=warning", out)
         patch = next(c for c in self.fake.calls if c[0] == "PATCH")
         self.assertEqual(patch[2], {"pipelines": [{"id": 65, "authorized": True}]})
 
@@ -1458,7 +1459,16 @@ class PermitTest(unittest.TestCase):
             with self.subTest(case=case):
                 granted, out = self.permit(routes)
                 self.assertEqual(granted, "manual")
-                self.assertIn("View, Permit", out)
+                # Als Warnung, damit der grüne Lauf den offenen Handgriff in der Übersicht zeigt.
+                warnings = [line for line in out.splitlines() if line.startswith("##vso[task.logissue type=warning]")]
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("View, Permit", warnings[0])
+                self.assertIn("mode new", warnings[0])
+
+    def test_unsichtbares_repo_nennt_den_grund(self):
+        _, out = self.permit({("GET", f"{ORG}/{TARGET}/_apis/git/repositories/kundenportal"): None})
+        self.assertIn("nur Repos, die der Lauf selbst referenziert", out)
+        self.assertEqual([c[0] for c in self.fake.calls], ["GET"])
 
 
 # --- hand-over ---------------------------------------------------------------------------------
@@ -1829,6 +1839,12 @@ class ResultTest(unittest.TestCase):
             "serviceConnections": ["sc-kundenportal-dev", "sc-kundenportal-prod"], "pipelineId": "12",
             "firstRun": {"id": "5", "url": "https://dev.azure.com/org/x"}, "permit": None, "handOver": "done",
             "versions": {"seed-pipelines": "v0.26.0", "seed-template": "v0.23.0", "seed-terraform": "v0.22.0"}})
+
+    def test_offener_handgriff_nach_create_project(self):
+        data = self.result(AGENT_JOBSTATUS="Succeeded", SEED_MODE="createProject", SEED_DRY_RUN="false", SEED_NAME="kundenportal",
+                           SEED_ENVIRONMENTS='["dev"]', SEED_PROJECT_ID=TARGET, SEED_REPOSITORY="kundenportal", SEED_PERMIT="manual")
+        self.assertEqual((data["status"], data["permit"], data["project"]["id"], data["repository"]),
+                         ("Succeeded", "manual", TARGET, "kundenportal"))
 
     def test_nach_einem_fehler_im_ersten_schritt(self):
         data = self.result(AGENT_JOBSTATUS="Failed", SEED_MODE="new", SEED_DRY_RUN="true", SEED_NAME="kundenportal",

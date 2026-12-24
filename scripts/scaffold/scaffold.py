@@ -1731,20 +1731,23 @@ def run_policy(ado: AzureDevOps, central_id: str, options: PolicyOptions, today:
 
 def run_permit(ado: AzureDevOps, central_id: str, project_id: str, repository: str, pipeline_id: str) -> int:
     """Gibt dieser Pipeline das Repo des neuen Projekts frei, damit der Lauf mit mode new nicht auf den
-    Klick View, Permit wartet. Scheitert nie: Dann bleibt es bei dem Klick (jobToken sieht ein leeres
-    Repo unter "Protect access to repositories" unter Umständen nicht)."""
+    Klick View, Permit wartet. Scheitert nie: Dann bleibt es bei dem Klick, mit einer Warnung im Lauf und
+    permit manual im Ergebnis. Unter "Protect access to repositories in YAML pipelines" ist das der
+    Normalfall: Das Job-Token gilt nur für Repos, die der Lauf referenziert, und das neue Repo kann er
+    nicht referenzieren, weil es beim Start noch nicht da war. Warten oder weitere Rechte ändern daran
+    nichts."""
     if not pipeline_id.isdigit():
         fail(f"Pipeline-ID fehlt oder ist ungültig: {clean(pipeline_id)}")
 
     def manual(reason: str) -> int:
-        log(f"Freigabe des Repos {clean(repository)} nicht erteilt ({reason}). Der nächste Lauf wartet einmal auf den Klick "
-            "View, Permit.")
+        warn(f"Ein Handgriff bleibt: Das Repo {clean(repository)} ist für diese Pipeline noch nicht freigegeben ({reason}). "
+             "Der Lauf mit mode new hält einmal an; dort auf View, Permit klicken.")
         set_variable("seedPermit", "manual")
         return 0
 
     repo = ado.request("GET", f"{repositories_api(ado, project_id)}/{q(repository)}?{API}", missing_ok=True)
     if not repo:
-        return manual("Repo für das Scaffold noch nicht sichtbar")
+        return manual("das Job-Token sieht nur Repos, die der Lauf selbst referenziert")
     url = f"{ado.org}/{central_id}/_apis/pipelines/pipelinePermissions/repository/{project_id}.{repo['id']}?{API_PREVIEW}"
     if ado.request("PATCH", url, {"pipelines": [{"id": int(pipeline_id), "authorized": True}]}, missing_ok=True) is None:
         return manual("Azure DevOps lehnt sie für das Scaffold ab")
