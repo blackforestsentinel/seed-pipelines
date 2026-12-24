@@ -1,0 +1,46 @@
+{
+  "description": "Grenzen der Bereiche, mehrere Bereiche je Paket, vierstellige und Vorabversionen, zwei Versionen desselben Pakets.",
+  "today": "2027-03-15",
+  "rules": {"version": 1, "block": ["high", "critical"], "expired": "block"},
+  "packages": {
+    "nuget": [
+      ["Example.Four", "4.0.0.1", "direct", ["Api"]],
+      ["Example.Four", "4.0.0.2", "direct", ["Worker"]],
+      ["Example.Pre", "2.0.0-beta.2", "direct", ["Api"]],
+      ["Example.Pre", "2.0.0", "direct", ["Worker"]],
+      ["Example.Two", "1.5.0", "direct", ["Api"]],
+      ["Example.Two", "2.5.0", "transitive", ["Api"]],
+      ["Example.Two", "1.9.9", "transitive", ["Worker"]]
+    ],
+    "npm": [
+      ["example-pre", "2.0.0-beta.2", "direct", ["frontend"]],
+      ["example-two", "1.0.0", "transitive", ["frontend"]],
+      ["example-two", "2.0.0", "direct", ["frontend"]],
+      ["example-two", "3.1.0", "direct", ["extension"]]
+    ]
+  },
+  "advisories": [
+    {"ecosystem": "nuget", "package": "Example.Four", "advisory": "GHSA-aaaa-aaaa-aaaa", "url": "https://github.com/advisories/GHSA-aaaa-aaaa-aaaa", "severity": "high", "range": "(4.0.0, 4.0.0.2)", "affects": ["4.0.0.1"]},
+    {"ecosystem": "nuget", "package": "Example.Pre", "advisory": "GHSA-bbbb-bbbb-bbbb", "url": "https://github.com/advisories/GHSA-bbbb-bbbb-bbbb", "severity": "high", "range": "[2.0.0-alpha, 2.0.0)", "affects": ["2.0.0-beta.2"]},
+    {"ecosystem": "nuget", "package": "Example.Two", "advisory": "GHSA-cccc-cccc-cccc", "url": "https://github.com/advisories/GHSA-cccc-cccc-cccc", "severity": "high", "range": "[1.0.0, 1.5.0]", "affects": ["1.5.0"]},
+    {"ecosystem": "nuget", "package": "Example.Two", "advisory": "GHSA-dddd-dddd-dddd", "url": "https://github.com/advisories/GHSA-dddd-dddd-dddd", "severity": "critical", "range": "[2.0.0, 3.0.0)", "affects": ["2.5.0"]},
+    {"ecosystem": "npm", "package": "example-pre", "advisory": "GHSA-eeee-eeee-eeee", "url": "https://github.com/advisories/GHSA-eeee-eeee-eeee", "severity": "high", "range": ">=1.0.0 <2.0.0", "affects": ["2.0.0-beta.2"]},
+    {"ecosystem": "npm", "package": "example-two", "advisory": "GHSA-ffff-ffff-ffff", "url": "https://github.com/advisories/GHSA-ffff-ffff-ffff", "severity": "high", "range": "<1.0.1 || >=3.0.0 <3.1.1", "affects": ["1.0.0", "3.1.0"]},
+    {"ecosystem": "npm", "package": "example-two", "advisory": "GHSA-gggg-gggg-gggg", "url": "https://github.com/advisories/GHSA-gggg-gggg-gggg", "severity": "critical", "range": ">=2.0.0 <=2.0.0", "affects": ["2.0.0"]}
+  ],
+  "exceptions": [],
+  "expected": {
+    "nuget": "findings",
+    "npm": "findings",
+    "findings": [
+      {"ecosystem": "nuget", "package": "Example.Four", "version": "4.0.0.1", "advisory": "GHSA-aaaa-aaaa-aaaa", "severity": "high", "blocks": true},
+      {"ecosystem": "nuget", "package": "Example.Pre", "version": "2.0.0-beta.2", "advisory": "GHSA-bbbb-bbbb-bbbb", "severity": "high", "blocks": true},
+      {"ecosystem": "nuget", "package": "Example.Two", "version": "1.5.0", "advisory": "GHSA-cccc-cccc-cccc", "severity": "high", "blocks": true},
+      {"ecosystem": "nuget", "package": "Example.Two", "version": "2.5.0", "advisory": "GHSA-dddd-dddd-dddd", "severity": "critical", "blocks": true},
+      {"ecosystem": "npm", "package": "example-pre", "version": "2.0.0-beta.2", "advisory": "GHSA-eeee-eeee-eeee", "severity": "high", "blocks": true},
+      {"ecosystem": "npm", "package": "example-two", "version": "1.0.0", "advisory": "GHSA-ffff-ffff-ffff", "severity": "high", "blocks": true},
+      {"ecosystem": "npm", "package": "example-two", "version": "3.1.0", "advisory": "GHSA-ffff-ffff-ffff", "severity": "high", "blocks": true},
+      {"ecosystem": "npm", "package": "example-two", "version": "2.0.0", "advisory": "GHSA-gggg-gggg-gggg", "severity": "critical", "blocks": true}
+    ]
+  }
+}

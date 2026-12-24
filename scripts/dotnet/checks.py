@@ -15,6 +15,8 @@
               --package-lock-only), auch transitiv: wie bei NuGet, dieselbe Liste build.ignoreAdvisories
             - Vorabversionen direkter Laufzeit-Abhängigkeiten: wie bei NuGet, dieselbe Liste
               build.prereleasePackages
+  report    fasst die Ergebnisse von packages und npm (--report-file) mit Paketliste, Ausnahmen und
+            Seed-Versionen zu seed-report.json zusammen (README, Seed-Bericht); endet immer mit 0
   format    dotnet format whitespace --verify-no-changes auf der Solution
   suppressions
             RS0030 (verbotene APIs) und die Regeln aus Bfs.Seed (SEEDAUTH…, SEEDSUPPRESS…,
@@ -27,7 +29,8 @@ Läuft im Checkout des Projekts. Werte aus dem Repo und Ausgaben von dotnet und 
 bereinigt ins Log. Scheitert dotnet list package oder npm audit am Netz oder an sich selbst, gibt es
 eine Warnung statt eines Fehlers: Ein Ausfall von nuget.org oder der npm-Registry soll weder PR noch
 Deploy aufhalten. Die Ausnahmen in project.yaml prüft das Skript trotzdem; ein Eintrag ohne reason
-ist immer ein Fehler.
+ist immer ein Fehler. Eine Ausnahme mit expires gilt bis einschließlich dieses Tages (UTC); danach zählt
+die Lücke oder Vorabversion wieder wie ohne Ausnahme. Ohne expires gibt es nur eine Warnung.
 
 Ob ein Eintrag in build.prereleasePackages oder build.ignoreAdvisories nichts mehr trifft, entscheidet
 über beide Prüfungen hinweg: packages mit --state-file legt sein Ergebnis in der Datei ab und
@@ -40,6 +43,7 @@ und für npm ein npm ab Version 7.
   python3 scripts/dotnet/checks.py todos --project-yaml project.yaml
   python3 scripts/dotnet/checks.py packages --solution api/Api.slnx --project-yaml project.yaml --state-file /tmp/seed.json
   python3 scripts/dotnet/checks.py npm --project-yaml project.yaml --state-file /tmp/seed.json
+  python3 scripts/dotnet/checks.py report --nuget-part /tmp/nuget.json --npm-part /tmp/npm.json --output /tmp/seed-report.json
   python3 scripts/dotnet/checks.py format --solution api/Api.slnx
   python3 scripts/dotnet/checks.py suppressions
 """
@@ -58,8 +62,9 @@ import tempfile
 import time
 import urllib.parse
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable, Iterable, Iterator, Mapping
 
 # Lücken fragt die Prüfung immer bei nuget.org ab (GitHub Advisory Database), nicht bei den Quellen
 # aus nuget.config: Ein privater Feed (Azure Artifacts) liefert keine Daten zu Lücken, und
@@ -71,8 +76,14 @@ TODO_MARKER = re.compile(r"TODO\s*\(onboarding\)", re.IGNORECASE)
 MIN_REASON = 10
 # Pakete von Seed selbst; zurückliegende Versionen meldet steps/seed-versions.yml, nicht diese Prüfung.
 SEED_PACKAGE_PREFIX = "bfs.seed."
-SEVERITY_ERROR = ("high", "critical")
-SEVERITY_WARNING = ("low", "moderate")
+# Regeln, nach denen ein Fund den Build aufhält, an dieser einen Stelle. Sie stehen im Seed-Bericht, damit
+# eine spätere Prüfung derselben Pakete genauso urteilt. Wer sie ändert, erhöht version und passt die
+# gemeinsamen Testfälle an (fixtures/verdict).
+#   block    Schweren, die ohne gültige Ausnahme ein Fehler sind
+#   expired  block: Eine abgelaufene Ausnahme gilt nicht mehr; warn: Sie gilt weiter, mit Warnung
+RULES = {"version": 1, "block": ["high", "critical"], "expired": "block"}
+# So viele Tage vor dem Ablauf einer Ausnahme beginnen die Warnungen.
+EXPIRY_WARNING_DAYS = 14
 # dotnet list package wiederholt Anfragen an einen Feed ohne Anmeldung (401) wie dotnet restore
 # lange; ohne Grenze stünde der Job bis zu seinem Timeout.
 LIST_TIMEOUT = 300
@@ -277,6 +288,7 @@ class Entry:
     reason: str
     line: int
     used: bool = False
+    expires: date | None = None   # letzter Tag, an dem die Ausnahme gilt
 
 
 @dataclass
@@ -285,6 +297,23 @@ class BuildConfig:
     prerelease: dict[str, Entry] = field(default_factory=dict)       # Schlüssel klein geschrieben
     advisories: dict[str, Entry] = field(default_factory=dict)
     problems: list[tuple[str, int]] = field(default_factory=list)    # (Meldung, Zeile)
+    today: date = field(default_factory=lambda: datetime.now(timezone.utc).date())
+
+    def expired(self, entry: Entry) -> bool:
+        return entry.expires is not None and entry.expires < self.today
+
+    def accepts(self, entry: Entry | None) -> bool:
+        """Deckt der Eintrag einen Fund? Trifft er einen, zählt er als benutzt, auch wenn er abgelaufen ist."""
+        if entry is None:
+            return False
+        entry.used = True
+        return not (self.expired(entry) and RULES["expired"] == "block")
+
+    def expired_note(self, entry: Entry | None) -> str:
+        """Zusatz für die Meldung zu einem Fund, dessen Ausnahme nicht mehr gilt."""
+        if entry is None or not self.expired(entry):
+            return ""
+        return f" Die Ausnahme in {self.path} ist am {entry.expires.isoformat()} abgelaufen."
 
 
 class _Mapping(dict):
@@ -309,7 +338,16 @@ def load_yaml(text: str):
         yield data
         data.update(loader.construct_mapping(node))
 
+    def timestamp(loader, node):
+        # 2027-02-30 passt auf das Muster, ist aber kein Datum: als Text weitergeben, damit die Meldung
+        # den Eintrag nennt, statt mit einem ValueError abzubrechen.
+        try:
+            return loader.construct_yaml_timestamp(node)
+        except ValueError:
+            return loader.construct_scalar(node)
+
     Loader.add_constructor("tag:yaml.org,2002:map", mapping)
+    Loader.add_constructor("tag:yaml.org,2002:timestamp", timestamp)
     try:
         return yaml.load(text, Loader=Loader)  # noqa: S506 – Loader leitet von SafeLoader ab
     except yaml.YAMLError as error:
@@ -317,6 +355,17 @@ def load_yaml(text: str):
         where = f" (Zeile {mark.line + 1})" if mark is not None else ""
         problem = getattr(error, "problem", None) or str(error)
         raise ConfigError(f"ist kein gültiges YAML{where}: {problem}") from None
+
+
+def parse_expires(value: object) -> date | None:
+    """Datum aus YAML (2027-03-15) oder als Text ("2027-03-15"); ValueError bei allem anderen."""
+    if value is None:
+        return None
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value.strip()):
+        return date.fromisoformat(value.strip())
+    raise ValueError("kein Datum JJJJ-MM-TT")
 
 
 def _entries(build: dict, key: str, id_key: str, config: BuildConfig) -> dict[str, Entry]:
@@ -348,11 +397,17 @@ def _entries(build: dict, key: str, id_key: str, config: BuildConfig) -> dict[st
             config.problems.append((f"build.{key}: reason von {short(name, 120)} ist zu kurz („{short(reason.strip(), 40)}“); "
                                     f"mindestens {MIN_REASON} Zeichen, die den Grund nennen.", line))
             continue
-        entries[name.strip().lower()] = Entry(name.strip(), reason.strip(), line)
+        try:
+            expires = parse_expires(item.get("expires"))
+        except ValueError:
+            config.problems.append((f"build.{key}: expires von {short(name, 120)} ist kein Datum "
+                                    f"(„{short(item.get('expires'), 40)}“); erwartet JJJJ-MM-TT, etwa 2027-03-15.", line))
+            continue
+        entries[name.strip().lower()] = Entry(name.strip(), reason.strip(), line, expires=expires)
     return entries
 
 
-def load_build_config(path: str) -> BuildConfig:
+def load_build_config(path: str, today: date | None = None) -> BuildConfig:
     """Liest build.prereleasePackages und build.ignoreAdvisories. Fehlerhafte Einträge landen in
     problems; eine unlesbare Datei ist ein ConfigError."""
     try:
@@ -360,7 +415,7 @@ def load_build_config(path: str) -> BuildConfig:
     except OSError as error:
         raise ConfigError(f"nicht lesbar: {error.strerror or error}") from None
     data = load_yaml(text)
-    config = BuildConfig(path)
+    config = BuildConfig(path) if today is None else BuildConfig(path, today=today)
     if not isinstance(data, dict):
         raise ConfigError("ist leer oder keine Abbildung mit Schlüsseln.")
     build = data.get("build")
@@ -373,6 +428,27 @@ def load_build_config(path: str) -> BuildConfig:
     config.prerelease = _entries(build, "prereleasePackages", "name", config)
     config.advisories = _entries(build, "ignoreAdvisories", "id", config)
     return config
+
+
+def warn_expiry(config: BuildConfig, log: Log) -> None:
+    """Warnungen zum Ablaufdatum. Fehlt es, bricht nichts ab: Ausnahmen aus der Zeit vor expires gelten
+    weiter. Bricht der Build wegen einer abgelaufenen Ausnahme ab, meldet das die Prüfung am Fund."""
+    for name, entries in (("prerelease", config.prerelease), ("advisories", config.advisories)):
+        for entry in entries.values():
+            what = f"{LISTS[name]}: Ausnahme {short(entry.key, 120)}"
+            if entry.expires is None:
+                log.warning(f"{what} hat kein Ablaufdatum. expires: JJJJ-MM-TT ergänzen, damit sie nicht unbemerkt "
+                            "bestehen bleibt.", config.path, entry.line)
+                continue
+            left = (entry.expires - config.today).days
+            if left < 0:
+                effect = "Sie gilt nicht mehr" if RULES["expired"] == "block" else "Sie gilt vorerst weiter"
+                log.warning(f"{what} ist am {entry.expires.isoformat()} abgelaufen. {effect}: das Paket heben und den "
+                            "Eintrag entfernen, oder mit neuem Grund und neuem expires verlängern.", config.path, entry.line)
+            elif left <= EXPIRY_WARNING_DAYS:
+                when = "heute" if left == 0 else "morgen" if left == 1 else f"in {left} Tagen"
+                log.warning(f"{what} gilt nur noch bis {entry.expires.isoformat()} ({when}). Danach bricht der Build ab, "
+                            "wenn der Grund noch besteht.", config.path, entry.line)
 
 
 # --- Unbenutzte Ausnahmen über NuGet und npm hinweg --------------------------------------------
@@ -429,6 +505,63 @@ def warn_unused(config: BuildConfig, path: str, usage: dict[str, Usage], scope: 
                             "Lücke nicht mehr. Den Eintrag entfernen.", path, entry.line)
 
 
+# --- Teile des Seed-Berichts -------------------------------------------------------------------
+# packages und npm legen mit --report-file ihr Ergebnis ab, report fügt beide zusammen (unten). Die Funde
+# entstehen in den Prüfungen selbst, an derselben Stelle wie die Meldung im Log.
+
+@dataclass
+class Part:
+    """Ergebnis einer Prüfung für den Bericht. Ohne vollständige Prüfung bleibt es bei failed."""
+    result: str = "failed"                # ok, findings, failed, none (kein npm-Projekt im Repo)
+    # Zeilen [Name, Version, direct|transitive, [Projekte]]; None: Liste unbekannt, nicht leer
+    packages: list[list] | None = None
+    findings: list[dict] = field(default_factory=list)
+
+    def finish(self, complete: bool) -> None:
+        self.result = "failed" if not complete else "findings" if self.findings else "ok"
+
+
+def finding(ecosystem: str, package: str, version: str, advisory: str, severity: str, blocks: bool) -> dict:
+    return {"ecosystem": ecosystem, "package": clean(package), "version": clean(version), "advisory": clean(advisory),
+            "severity": clean(severity).lower(), "blocks": blocks}
+
+
+def package_rows(items: Iterable[tuple[str, str, bool, str]]) -> list[list]:
+    """(Name, Version, direkt, Projekt) zu sortierten Zeilen, eine je Name, Version und Art."""
+    rows: dict[tuple[str, str, str], tuple[str, set[str]]] = {}
+    for name, version, direct, project in items:
+        kind = "direct" if direct else "transitive"
+        rows.setdefault((name.lower(), version, kind), (name, set()))[1].add(project)
+    return [[clean(name), clean(version), kind, sorted(clean(project) for project in used)]
+            for (_, version, kind), (name, used) in sorted(rows.items())]
+
+
+def try_rows(make: Callable[[], list[list] | None], log: Log) -> list[list] | None:
+    """Die Paketliste braucht nur der Bericht: Ein Fehler dabei darf die Prüfung nicht abbrechen."""
+    try:
+        return make()
+    except Exception as error:  # nie den Build aufhalten
+        log.info(f"Paketliste für den Seed-Bericht nicht ermittelt: {type(error).__name__}: {error}")
+        return None
+
+
+def save_part(path: str, part: Part, log: Log) -> None:
+    """Schreibt den Teil; ein Fehler dabei hält den Build nie auf."""
+    try:
+        Path(path).write_text(json.dumps(vars(part), ensure_ascii=False), encoding="utf-8")
+    except (OSError, ValueError, TypeError) as error:
+        log.info(f"Teil des Seed-Berichts nicht geschrieben: {type(error).__name__}: {error}")
+
+
+def load_part(path: str | None) -> Part:
+    """Teil aus der Datei; fehlt er oder ist er unlesbar (Schritt lief nicht), ein leerer mit failed."""
+    try:
+        data = json.loads(Path(path or "").read_text(encoding="utf-8"))
+        return Part(data["result"], data["packages"], data["findings"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return Part()
+
+
 # --- Prüfungen ---------------------------------------------------------------------------------
 
 def check_todos(path: str, log: Log) -> None:
@@ -483,12 +616,11 @@ def check_prerelease(data: dict, config: BuildConfig, log: Log) -> None:
     for key, group in sorted(found.items()):
         what = f"{group['id']} {joined(group['versions'])} ({joined(group['projects'])})"
         entry = config.prerelease.get(key)
-        if entry:
-            entry.used = True
+        if config.accepts(entry):
             log.info(f"Vorabversion erlaubt: {what}. Grund laut {config.path}: {short(entry.reason, 300)}")
         else:
             log.error(f"Vorabversion ohne Begründung: {what}. Eine stabile Version referenzieren oder das Paket mit "
-                      f"reason in {config.path} unter build.prereleasePackages eintragen ({CHECK_DOC}).")
+                      f"reason in {config.path} unter build.prereleasePackages eintragen ({CHECK_DOC}).{config.expired_note(entry)}")
     if not found:
         log.info("Keine Vorabversionen unter den direkten Paketreferenzen.")
 
@@ -498,32 +630,38 @@ def advisory_id(url: str) -> str:
     return url.rstrip("/").rsplit("/", 1)[-1] if "/" in url else url
 
 
-def check_vulnerabilities(data: dict, config: BuildConfig, log: Log) -> None:
+def check_vulnerabilities(data: dict, config: BuildConfig, log: Log) -> list[dict]:
+    """Meldet die Lücken und liefert sie für den Bericht, je Paket, Version und Advisory."""
+    findings = []
     found: dict[str, dict] = {}
     for package in iter_packages(data):
         for severity, url in package.vulnerabilities:
             ident = advisory_id(url) or "?"
             group = found.setdefault(ident.lower(), {"id": ident, "url": url, "severity": severity,
                                                      "packages": set(), "projects": set()})
-            group["packages"].add(f"{package.id} {package.resolved}")
+            group["packages"].add((package.id, package.resolved))
             group["projects"].add(f"{package.project} (transitiv)" if package.transitive else package.project)
     for key, group in sorted(found.items()):
         severity = group["severity"]
-        what = (f"Lücke {group['id']} ({severity or 'Schwere unbekannt'}) in {joined(group['packages'])}, "
+        what = (f"Lücke {group['id']} ({severity or 'Schwere unbekannt'}) in {joined({f'{name} {version}' for name, version in group['packages']})}, "
                 f"{projects(group['projects'])}: {group['url']}")
         entry = config.advisories.get(key) or config.advisories.get(group["url"].lower())
-        if entry:
-            entry.used = True
+        blocks = False
+        if config.accepts(entry):
             log.info(f"{what}. Hingenommen laut {config.path}: {short(entry.reason, 300)}")
-        elif severity.lower() in SEVERITY_ERROR:
+        elif severity.lower() in RULES["block"]:
+            blocks = True
             log.error(f"{what}. Das Paket auf eine Version ohne die Lücke heben (ein transitives Paket mit einer direkten "
                       f"Referenz) oder die Advisory mit reason in {config.path} unter build.ignoreAdvisories eintragen "
-                      f"({CHECK_DOC}).")
+                      f"({CHECK_DOC}).{config.expired_note(entry)}")
         else:
             # Low, Moderate und unbekannte Schwere: sichtbar, aber kein Halt.
             log.warning(f"{what}. Das Paket bei Gelegenheit heben.")
+        findings += [finding("nuget", name, version, group["id"], severity, blocks)
+                     for name, version in sorted(group["packages"])]
     if not found:
         log.info("Keine bekannten Lücken in den Paketen (direkt und transitiv).")
+    return findings
 
 
 def version_key(version: str) -> tuple | None:
@@ -606,23 +744,34 @@ def check_outdated(data: dict, minor: dict | None, log: Log) -> None:
 
 
 def check_packages(dotnet: str, solution: str, project_yaml: str, runner: Runner, log: Log,
-                   state_file: str | None = None) -> None:
+                   state_file: str | None = None, part: Part | None = None, today: date | None = None) -> None:
+    """part bekommt das Ergebnis für den Seed-Bericht; am Urteil des Builds ändert er nichts."""
+    part = part or Part()
     try:
-        config = load_build_config(project_yaml)
+        config = load_build_config(project_yaml, today)
     except ConfigError as error:
         log.error(f"{project_yaml} {error}", project_yaml)
         return
     for message, line in config.problems:
         log.error(message, project_yaml, line)
+    warn_expiry(config, log)
 
-    plain = list_packages(dotnet, solution, [], "Prüfung auf Vorabversionen", runner, log)
+    # Mit transitiven Paketen nur für die Paketliste im Seed-Bericht; Vorabversionen zählen nur direkt.
+    plain = list_packages(dotnet, solution, ["--include-transitive"], "Prüfung auf Vorabversionen", runner, log)
     if plain is not None:
+        part.packages = try_rows(lambda: package_rows(
+            (package.id, package.resolved, not package.transitive, package.project)
+            for package in iter_packages(plain) if package.resolved), log)
         check_prerelease(plain, config, log)
 
     vulnerable = list_packages(dotnet, solution, ["--vulnerable", "--include-transitive", "--source", NUGET_ORG],
                                "Prüfung auf bekannte Lücken", runner, log)
     if vulnerable is not None:
-        check_vulnerabilities(vulnerable, config, log)
+        part.findings = check_vulnerabilities(vulnerable, config, log)
+    # Meldet dotnet trotz Code 0 einen Fehler (etwa eine Quelle ohne Antwort), ist „keine Lücken“ nicht belegt.
+    broken = any(isinstance(problem, dict) and str(problem.get("level") or "error").lower() != "warning"
+                 for problem in (vulnerable or {}).get("problems") or [])
+    part.finish(vulnerable is not None and not broken)
 
     outdated = list_packages(dotnet, solution, ["--outdated"], "Prüfung auf veraltete Pakete", runner, log)
     if outdated is not None:
@@ -839,6 +988,79 @@ def npm_direct_dependencies(project: NpmProject) -> Iterator[tuple[str, dict]]:
                 yield name, installed[name]
 
 
+def npm_packages(project: NpmProject) -> Iterator[tuple[str, str, bool, str]]:
+    """(Name, Version, direkt, Ordner) der Laufzeit-Pakete, dieselbe Auswahl wie npm audit --omit=dev: ohne
+    Workspaces und Verknüpfungen, ohne dev, aber mit optional, devOptional und peer. Bei einem Alias
+    (npm:axios@…) zählt der echte Name."""
+    lock = project.lock or {}
+    folder = Path(project.lock_path).parent.as_posix()
+    direct = {id(entry) for _, entry in npm_direct_dependencies(project)}
+
+    def installed() -> Iterator[tuple[str, dict]]:
+        packages = lock.get("packages")
+        if isinstance(packages, dict):
+            for key, entry in packages.items():
+                if "node_modules" in key.split("/") and isinstance(entry, dict):
+                    yield key.rsplit("node_modules/", 1)[-1], entry
+            return
+        # lockfileVersion 1: verschachtelte dependencies, ein Alias steht in der Version
+        stack = [lock]
+        while stack:
+            dependencies = stack.pop().get("dependencies")
+            for name, entry in dependencies.items() if isinstance(dependencies, dict) else ():
+                if isinstance(entry, dict):
+                    stack.append(entry)
+                    yield name, entry
+
+    for name, entry in installed():
+        version = str(entry.get("version") or "")
+        alias = re.fullmatch(r"npm:(.+)@([^@]+)", version)
+        if alias:
+            name, version = alias.groups()
+        if entry.get("dev") or entry.get("link") or not re.match(r"[0-9]", version):
+            continue
+        yield str(entry.get("name") or name), version, id(entry) in direct, folder
+
+
+def npm_part_packages(projects: list[NpmProject]) -> list[list] | None:
+    """Paketliste aller npm-Projekte; None, wenn eine Lock-Datei nicht lesbar ist."""
+    if any(project.lock is None for project in projects):
+        return None
+    return package_rows(row for project in projects for row in npm_packages(project))
+
+
+def _semver_key(version: str) -> tuple | None:
+    """Sortierschlüssel nach SemVer 2, Vorabversionen vor der fertigen; None, wenn es keine Version ist."""
+    match = re.fullmatch(r"[v=\s]*(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?", version.strip())
+    if not match:
+        return None
+    pre = tuple((0, int(part), "") if part.isdigit() else (1, 0, part) for part in (match[4] or "").split(".") if part)
+    return tuple(int(match[i]) for i in (1, 2, 3)), not pre, pre
+
+
+def npm_in_range(version: str, spec: str) -> bool | None:
+    """Liegt die Version im Bereich einer Advisory (>=1.0.0 <1.2.3 || 2.0.0)? None, wenn der Bereich etwas
+    anderes enthält. npm vergleicht hier mit includePrerelease, also ohne Sonderregel für Vorabversionen."""
+    current = _semver_key(version)
+    if current is None:
+        return None
+    matches = False
+    for part in spec.split("||"):
+        part = part.strip()
+        comparators = re.findall(r"(<=|>=|<|>|=)?\s*([^\s<>=,]+)", part)
+        inside = True
+        for operator, text in comparators:
+            limit = _semver_key(text)
+            if limit is None:
+                if text == "*" and not operator:
+                    continue
+                return None
+            inside = inside and {"<": current < limit, "<=": current <= limit, ">": current > limit,
+                                 ">=": current >= limit}.get(operator, current == limit)
+        matches = matches or inside
+    return matches
+
+
 def check_npm_prerelease(projects: list[NpmProject], config: BuildConfig, path: str, log: Log) -> None:
     found: dict[str, dict] = {}
     for project in projects:
@@ -856,13 +1078,13 @@ def check_npm_prerelease(projects: list[NpmProject], config: BuildConfig, path: 
     for key, group in sorted(found.items()):
         what = f"npm-Paket {group['id']} {joined(group['versions'])} ({joined(group['projects'])})"
         entry = config.prerelease.get(key)
-        if entry:
-            entry.used = True
+        if config.accepts(entry):
             log.info(f"Vorabversion erlaubt: {what}. Grund laut {path}: {short(entry.reason, 300)}")
         else:
             lock = next(iter(group["locks"])) if len(group["locks"]) == 1 else None
             log.error(f"Vorabversion ohne Begründung: {what}. Eine stabile Version in package.json eintragen oder das "
-                      f"Paket mit reason in {path} unter build.prereleasePackages eintragen ({CHECK_DOC}).", lock)
+                      f"Paket mit reason in {path} unter build.prereleasePackages eintragen ({CHECK_DOC})."
+                      f"{config.expired_note(entry)}", lock)
     if projects and not found:
         log.info("Keine Vorabversionen unter den direkten Laufzeit-Abhängigkeiten (npm).")
 
@@ -921,6 +1143,7 @@ class NpmAdvisory:
     url: str
     severity: str
     title: str
+    versions: set[str] = field(default_factory=set)   # betroffene Versionen des Pakets im Repo
 
 
 @dataclass
@@ -950,8 +1173,12 @@ def collect_npm_vulnerabilities(report: dict, project: NpmProject, found: dict[s
         for via in advisories:
             url = str(via.get("url") or "")
             ident = advisory_id(url) if url else f"npm-Advisory {via.get('source') or '?'}"
-            finding.advisories.setdefault(ident.lower(), NpmAdvisory(ident, url, str(via.get("severity") or ""),
-                                                                     str(via.get("title") or "")))
+            advisory = finding.advisories.setdefault(ident.lower(), NpmAdvisory(
+                ident, url, str(via.get("severity") or ""), str(via.get("title") or "")))
+            # npm nennt je Paket alle betroffenen Orte, aber nicht, welche Advisory welche Version trifft. Das
+            # sagt der Bereich; ist er nicht lesbar oder passt keine Version, gelten alle als betroffen.
+            found_versions = versions or {"?"}
+            advisory.versions |= {v for v in found_versions if npm_in_range(v, str(via.get("range") or ""))} or found_versions
 
 
 def _advisory_list(advisories: list[NpmAdvisory]) -> str:
@@ -964,31 +1191,39 @@ def _gaps(count: int) -> str:
     return "1 Lücke" if count == 1 else f"{count} Lücken"
 
 
-def check_npm_vulnerabilities(found: dict[str, NpmFinding], config: BuildConfig, path: str, log: Log) -> None:
+def check_npm_vulnerabilities(found: dict[str, NpmFinding], config: BuildConfig, path: str, log: Log) -> list[dict]:
     """Eine Meldung je Paket statt je Advisory: Ein altes Paket hat bei npm oft ein Dutzend, und
-    behoben werden sie alle mit derselben neuen Version. Die Ausnahmen gelten je Advisory."""
-    for name, finding in sorted(found.items()):
-        what = f"npm-Paket {name} {joined(finding.versions)} in {joined(finding.projects)}"
+    behoben werden sie alle mit derselben neuen Version. Die Ausnahmen gelten je Advisory. Liefert die
+    Funde für den Bericht, dort je Paket, Version und Advisory."""
+    findings = []
+    for name, item in sorted(found.items()):
+        what = f"npm-Paket {name} {joined(item.versions)} in {joined(item.projects)}"
         open_advisories = []
-        for key, advisory in sorted(finding.advisories.items()):
+        notes = ""
+        for key, advisory in sorted(item.advisories.items()):
             entry = config.advisories.get(key) or config.advisories.get(advisory.url.lower())
-            if entry:
-                entry.used = True
+            accepted = config.accepts(entry)
+            if accepted:
                 log.info(f"Lücke {advisory.id} ({advisory.severity or 'Schwere unbekannt'}) in {what}: {advisory.url}. "
                          f"Hingenommen laut {path}: {short(entry.reason, 300)}")
             else:
                 open_advisories.append(advisory)
+            blocks = not accepted and advisory.severity.lower() in RULES["block"]
+            if blocks and entry:
+                notes += f" Die Ausnahme für {advisory.id} ist am {entry.expires.isoformat()} abgelaufen."
+            findings += [finding("npm", name, version, advisory.id, advisory.severity, blocks)
+                         for version in sorted(advisory.versions)]
         if not open_advisories:
             continue
-        severe = [a for a in open_advisories if a.severity.lower() in SEVERITY_ERROR]
+        severe = [a for a in open_advisories if a.severity.lower() in RULES["block"]]
         other = [a for a in open_advisories if a not in severe]
-        lock = next(iter(finding.locks)) if len(finding.locks) == 1 else None
+        lock = next(iter(item.locks)) if len(item.locks) == 1 else None
         if severe:
             also = f"; dazu {_gaps(len(other))} Low oder Moderate" if other else ""
             log.error(f"{what}: {_gaps(len(severe))} High oder Critical: {_advisory_list(severe)}{also}. Das Paket auf "
                       "eine Version ohne diese Lücken heben (etwa npm audit fix im Ordner des Projekts; ein transitives "
                       "Paket über die direkte Abhängigkeit oder overrides in package.json) oder jede Advisory mit reason "
-                      f"in {path} unter build.ignoreAdvisories eintragen ({CHECK_DOC}).", lock)
+                      f"in {path} unter build.ignoreAdvisories eintragen ({CHECK_DOC}).{notes}", lock)
         else:
             # Low, Moderate und unbekannte Schwere: sichtbar, aber kein Halt, wie bei NuGet.
             log.warning(f"{what}: {_gaps(len(other))} Low oder Moderate: {_advisory_list(other)}. Das Paket bei "
@@ -996,11 +1231,12 @@ def check_npm_vulnerabilities(found: dict[str, NpmFinding], config: BuildConfig,
         for advisory in severe + other:
             log.info(f"  {advisory.id} ({advisory.severity or 'Schwere unbekannt'}) {name}: {short(advisory.title, 160)} "
                      f"{advisory.url}")
+    return findings
 
 
 def audit_npm(projects: list[NpmProject], npm: str | None, config: BuildConfig, path: str, runner: Runner,
-              log: Log) -> bool:
-    """npm audit je Projekt; True, wenn alle Projekte geprüft sind."""
+              log: Log, part: Part) -> bool:
+    """npm audit je Projekt; True, wenn alle Projekte geprüft sind. Die Funde kommen in part."""
     if not projects:
         return True
     if npm is None:
@@ -1027,21 +1263,26 @@ def audit_npm(projects: list[NpmProject], npm: str | None, config: BuildConfig, 
         prod = f"{counts['prod']} Laufzeit-Pakete, " if isinstance(counts, dict) and "prod" in counts else ""
         log.info(f"npm audit in {project.label}: {prod}{result.seconds:.0f} s")
         collect_npm_vulnerabilities(data, project, found)
-    check_npm_vulnerabilities(found, config, path, log)
+    part.findings = check_npm_vulnerabilities(found, config, path, log)
     if complete and not found:
         log.info("Keine bekannten Lücken in den Laufzeit-Abhängigkeiten (npm, direkt und transitiv).")
     return complete
 
 
 def check_npm(root: Path, project_yaml: str, npm: str | None, runner: Runner, log: Log,
-              state_file: str | None = None) -> None:
+              state_file: str | None = None, part: Part | None = None, today: date | None = None) -> None:
+    part = part or Part()
     try:
-        config = load_build_config(project_yaml)
+        config = load_build_config(project_yaml, today)
     except ConfigError as error:
         log.error(f"{project_yaml} {error}", project_yaml)
         return
     for message, line in config.problems:
         log.error(message, project_yaml, line)
+    # Lief „NuGet-Pakete prüfen“ schon, stehen die Warnungen zum Ablauf dort.
+    nuget = load_state(state_file, "nuget") if state_file else None
+    if nuget is None:
+        warn_expiry(config, log)
 
     projects, unchecked = find_npm_projects(root)
     for item in unchecked:
@@ -1060,14 +1301,18 @@ def check_npm(root: Path, project_yaml: str, npm: str | None, runner: Runner, lo
         log.info("Keine package-lock.json im Repo, keine npm-Pakete zu prüfen.")
 
     check_npm_prerelease(readable, config, project_yaml, log)
-    audited = audit_npm(readable, npm, config, project_yaml, runner, log)
+    part.packages = try_rows(lambda: npm_part_packages(projects), log)
+    audited = audit_npm(readable, npm, config, project_yaml, runner, log, part)
 
     complete = len(readable) == len(projects)
+    if projects:
+        part.finish(complete and audited)
+    else:
+        part.result = "none"
     usage = {"prerelease": Usage(complete, used_keys(config.prerelease)),
              "advisories": Usage(complete and audited, used_keys(config.advisories))}
     scope = "npm"
     if state_file:
-        nuget = load_state(state_file, "nuget")
         if nuget is None:
             log.info(f"Kein Ergebnis von „NuGet-Pakete prüfen“ in {state_file}.")
             nuget = {name: Usage(False) for name in LISTS}
@@ -1253,6 +1498,107 @@ def check_suppressions(root: Path, log: Log) -> None:
         log.info("Keine Abschaltung von RS0030, SEEDAUTH…, SEEDSUPPRESS… oder SEEDOPENAPI… gefunden.")
 
 
+# --- Seed-Bericht ------------------------------------------------------------------------------
+# seed-report.json beschreibt den Stand eines Builds auf main: Paketliste, Funde, Ausnahmen, Seed-Versionen.
+# Damit lassen sich neue Lücken später ohne neuen Build erkennen. Format: README, „Seed-Bericht“. Der Befehl
+# scheitert nie; was fehlt, steht als failed oder null im Bericht.
+
+REPORT_SCHEMA = 1
+SEED_WEB_PREFIX = "@blackforestsentinel/seed-web-"
+# Wie MODULE in steps/seed-versions.yml
+SEED_MODULE = re.compile(r'source\s*=\s*"git::https://github\.com/[A-Za-z0-9-]+/seed-terraform(?:\.git)?//[^"?]*'
+                         r'\?(?:[^"]*&)?ref=([^"&]+)"')
+
+
+def seed_module_refs(root: Path) -> list[str]:
+    """Alle ?ref= der Module aus seed-terraform im Repo."""
+    refs = set()
+    for directory, subdirectories, files in os.walk(root):
+        subdirectories[:] = [d for d in subdirectories if d.lower() not in NPM_SKIP_DIRECTORIES]
+        for name in files:
+            if name.endswith(".tf"):
+                try:
+                    refs.update(SEED_MODULE.findall(Path(directory, name).read_text(encoding="utf-8", errors="replace")))
+                except OSError:
+                    continue
+    return sorted(clean(ref) for ref in refs)
+
+
+def lowest_versions(items: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """Je Paket eine Version, bei mehreren die niedrigste: Sie bestimmt, was noch zu heben ist."""
+    found: dict[str, str] = {}
+    for name, version in items:
+        if name not in found or is_newer(found[name], version):
+            found[name] = version
+    return dict(sorted(found.items()))
+
+
+def report_exceptions(config: BuildConfig) -> list[dict]:
+    return [{"kind": kind, "id": clean(entry.key), "reason": short(entry.reason, 500),
+             "expires": entry.expires.isoformat() if entry.expires else None}
+            for kind, entries in (("advisory", config.advisories), ("prerelease", config.prerelease))
+            for entry in entries.values()]
+
+
+def build_report(root: Path, project_yaml: str, nuget: Part, npm: Part, env: Mapping[str, str], now: datetime,
+                 log: Log) -> dict:
+    try:
+        head = load_yaml(Path(project_yaml).read_text(encoding="utf-8-sig"))
+        config = load_build_config(project_yaml)
+    except (OSError, ConfigError) as error:
+        # Den Fehler melden schon die Prüfungen; hier fehlen dann nur die Angaben.
+        log.info(f"Seed-Bericht ohne Angaben aus {project_yaml}: {error}")
+        head, config = {}, BuildConfig(project_yaml)
+    npm_projects, _ = find_npm_projects(root)
+    if npm.packages is None:
+        # Der Schritt lief nicht, etwa weil die NuGet-Prüfung vorher gescheitert ist. Die Liste steht trotzdem
+        # in den Lock-Dateien; geprüft ist sie nicht, das Ergebnis bleibt failed. Ohne Lock-Datei gibt es nichts.
+        npm.packages = npm_part_packages(npm_projects)
+        if not npm_projects:
+            npm.result = "none"
+    ref = str(env.get("SEED_PIPELINES_REF") or "")
+    run_id = str(env.get("BUILD_BUILDID") or "")
+    return {
+        "schema": REPORT_SCHEMA,
+        "project": short(head.get("project") or ""),
+        "owner": short(head.get("owner") or ""),
+        "commit": short(env.get("BUILD_SOURCEVERSION") or ""),
+        "runId": int(run_id) if run_id.isdecimal() else None,
+        "generatedAt": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "rules": RULES,
+        "versions": {
+            # Ohne die Variable aus web-app.yml bleibt der Makro-Text stehen, er beginnt mit $.
+            "pipelines": None if not ref or ref.startswith("$") else short(ref.removeprefix("refs/tags/")),
+            "modules": seed_module_refs(root),
+            "nuget": None if nuget.packages is None else lowest_versions(
+                (name, version) for name, version, kind, _ in nuget.packages
+                if kind == "direct" and name.lower().startswith(SEED_PACKAGE_PREFIX)),
+            "web": lowest_versions((clean(name), clean(entry.get("version") or "")) for project in npm_projects
+                                   for name, entry in npm_direct_dependencies(project)
+                                   if name.startswith(SEED_WEB_PREFIX) and entry.get("version")),
+        },
+        "packages": {"nuget": nuget.packages, "npm": npm.packages},
+        "exceptions": report_exceptions(config),
+        "build": {"nuget": nuget.result, "npm": npm.result, "findings": nuget.findings + npm.findings},
+    }
+
+
+def write_report(args: argparse.Namespace, log: Log) -> None:
+    try:
+        report = build_report(Path(args.root).resolve(), args.project_yaml, load_part(args.nuget_part),
+                              load_part(args.npm_part), os.environ, datetime.now(timezone.utc), log)
+        text = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+        Path(args.output).write_text(text + "\n", encoding="utf-8")
+    except Exception as error:  # nie den Build aufhalten
+        log.warning(f"Kein Seed-Bericht geschrieben ({type(error).__name__}: {short(error)}). Der Build läuft weiter.")
+        return
+    build = report["build"]
+    counts = {name: "unbekannt" if rows is None else len(rows) for name, rows in report["packages"].items()}
+    log.info(f"Seed-Bericht: NuGet {build['nuget']} ({counts['nuget']} Pakete), npm {build['npm']} ({counts['npm']} Pakete), "
+             f"{len(build['findings'])} Funde, davon {sum(f['blocks'] for f in build['findings'])} blockierend; "
+             f"{len(text.encode()) // 1024 + 1} KB.")
+
+
 # --- Aufruf ------------------------------------------------------------------------------------
 
 def main(argv: list[str] | None = None, runner: Runner = run) -> int:
@@ -1267,11 +1613,20 @@ def main(argv: list[str] | None = None, runner: Runner = run) -> int:
     packages.add_argument("--project-yaml", default="project.yaml")
     packages.add_argument("--dotnet", default="dotnet")
     packages.add_argument("--state-file", help=state_help)
+    part_help = "Datei für das Ergebnis dieser Prüfung, das report in den Seed-Bericht übernimmt"
+    packages.add_argument("--report-file", help=part_help)
     npm = commands.add_parser("npm", help="Lücken und Vorabversionen der npm-Projekte im Repo")
     npm.add_argument("--project-yaml", default="project.yaml")
     npm.add_argument("--root", default=".")
     npm.add_argument("--npm", default="npm")
     npm.add_argument("--state-file", help=state_help)
+    npm.add_argument("--report-file", help=part_help)
+    report = commands.add_parser("report", help="seed-report.json aus den Teilen von packages und npm")
+    report.add_argument("--project-yaml", default="project.yaml")
+    report.add_argument("--root", default=".")
+    report.add_argument("--nuget-part", help="--report-file von packages")
+    report.add_argument("--npm-part", help="--report-file von npm")
+    report.add_argument("--output", required=True)
     fmt = commands.add_parser("format", help="dotnet format whitespace --verify-no-changes")
     fmt.add_argument("--solution", required=True)
     fmt.add_argument("--dotnet", default="dotnet")
@@ -1286,10 +1641,22 @@ def main(argv: list[str] | None = None, runner: Runner = run) -> int:
     if args.command == "todos":
         check_todos(args.project_yaml, log)
     elif args.command == "packages":
-        check_packages(args.dotnet, args.solution, args.project_yaml, runner, log, args.state_file)
+        part = Part()
+        try:
+            check_packages(args.dotnet, args.solution, args.project_yaml, runner, log, args.state_file, part)
+        finally:
+            if args.report_file:
+                save_part(args.report_file, part, log)
     elif args.command == "npm":
         # Unter Windows (lokal) findet erst which npm.cmd.
-        check_npm(Path(args.root), args.project_yaml, shutil.which(args.npm), runner, log, args.state_file)
+        part = Part()
+        try:
+            check_npm(Path(args.root), args.project_yaml, shutil.which(args.npm), runner, log, args.state_file, part)
+        finally:
+            if args.report_file:
+                save_part(args.report_file, part, log)
+    elif args.command == "report":
+        write_report(args, log)
     elif args.command == "suppressions":
         check_suppressions(Path(args.root).resolve(), log)
     else:

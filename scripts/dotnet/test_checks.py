@@ -34,9 +34,11 @@ build:
   prereleasePackages:
     - name: Example.Preview
       reason: Nur die Vorabversion kann X; stabile Version folgt.
+      expires: 2099-12-31
   ignoreAdvisories:
     - id: GHSA-5crp-9r3c-p9vr
       reason: Betrifft nur Eingaben, die die API nicht annimmt.
+      expires: 2099-12-31
 """
 
 
@@ -115,8 +117,8 @@ class TodoTests(Work):
             checks.check_todos(str(self.project_yaml), log)
         self.assertEqual((log.errors, log.warnings), (0, 3))
         self.assertIn(":3: Offenes TODO(onboarding)", out.getvalue())
-        self.assertIn(":13: Offenes TODO(onboarding)", out.getvalue())
-        self.assertIn(":14: Offenes TODO(onboarding)", out.getvalue())
+        self.assertIn(":15: Offenes TODO(onboarding)", out.getvalue())
+        self.assertIn(":16: Offenes TODO(onboarding)", out.getvalue())
 
     def test_annotation_has_file_and_line(self):
         log = checks.Log()

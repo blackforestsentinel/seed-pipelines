@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "project": "my-app",
+  "owner": "team@example.org",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "runId": 4711,
+  "generatedAt": "2027-03-15T08:30:00Z",
+  "rules": {"version": 1, "block": ["high", "critical"], "expired": "block"},
+  "versions": {
+    "pipelines": "v1.2.3",
+    "modules": ["v0.22.0"],
+    "nuget": {"Bfs.Seed.Auth": "0.14.0"},
+    "web": {"@blackforestsentinel/seed-web-core": "0.14.0"}
+  },
+  "packages": {
+    "nuget": [
+      ["Bfs.Seed.Auth", "0.14.0", "direct", ["Api"]],
+      ["Example.Json", "12.0.1", "direct", ["Api"]],
+      ["Example.Json", "12.0.1", "transitive", ["Api.Tests"]],
+      ["Example.Preview", "1.0.0-rc.1", "direct", ["Api"]]
+    ],
+    "npm": [
+      ["@blackforestsentinel/seed-web-core", "0.14.0", "direct", ["frontend"]],
+      ["example-lib", "1.0.0", "transitive", ["frontend"]]
+    ]
+  },
+  "exceptions": [
+    {"kind": "advisory", "id": "GHSA-aaaa-aaaa-aaaa", "reason": "Betrifft nur Eingaben, die die API nicht annimmt.", "expires": "2027-06-01"},
+    {"kind": "prerelease", "id": "Example.Preview", "reason": "Nur die Vorabversion kann X.", "expires": null}
+  ],
+  "build": {
+    "nuget": "findings",
+    "npm": "findings",
+    "findings": [
+      {"ecosystem": "nuget", "package": "Example.Json", "version": "12.0.1", "advisory": "GHSA-aaaa-aaaa-aaaa", "severity": "high", "blocks": false},
+      {"ecosystem": "npm", "package": "example-lib", "version": "1.0.0", "advisory": "GHSA-bbbb-bbbb-bbbb", "severity": "critical", "blocks": true}
+    ]
+  }
+}
