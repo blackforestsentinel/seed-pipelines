@@ -628,12 +628,17 @@ stages:
                   - ${{ if parameters.handOver }}:
                       - bash: |
                           set -euo pipefail
-                          python3 "$(seedRoot)/scripts/scaffold/scaffold.py" hand-over --project-id "$SEED_PROJECT_ID"
+                          python3 "$(seedRoot)/scripts/scaffold/scaffold.py" hand-over --project-id "$SEED_PROJECT_ID" \
+                            --name "$SEED_NAME" --environments-json "$SEED_ENVIRONMENTS" \
+                            --project-administrators-json "$SEED_PROJECT_ADMINISTRATORS"
                         displayName: Rechte im Zielprojekt abgeben
                         env:
                           SEED_AZDO_TOKEN: $(seedAzdoToken)
                           SEED_PROJECT_ID: $(seedProjectId)
                           SEED_PROJECT_CREATED: $(seedProjectCreated)
+                          SEED_NAME: ${{ parameters.name }}
+                          SEED_ENVIRONMENTS: ${{ convertToJson(parameters.environments) }}
+                          SEED_PROJECT_ADMINISTRATORS: ${{ convertToJson(parameters.projectAdministrators) }}
                       - task: AzureCLI@2
                         displayName: Abgabe festhalten
                         condition: and(not(canceled()), in(variables['seedHandOver'], 'done', 'partial'))
