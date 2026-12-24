@@ -8,8 +8,13 @@
                   seedProjectId, seedProjectName, seedRepository, seedRepositoryId,
                   seedDefaultBranch und seedRequesterIsMember (true: Mitgliedschaft in memberGroup
                   geprüft; Terraform nimmt die Person dann nicht auf).
+  prepare         createProject, vor create-project: prüft wie reserve, dass der Name frei ist, und
+                  merkt ihn mit einer zufälligen Kennung vor; mit dryRun prüft es nur. Setzt
+                  seedCreationToken (geheim) und seedCreation.
   create-project  legt ein Azure-DevOps-Projekt an (Modus createProject) und nimmt die startende
-                  Person als Contributor auf; gibt es das Projekt schon, prüft es nur.
+                  Person als Contributor auf; gibt es das Projekt schon, prüft es nur. Stammt es aus
+                  einem abgebrochenen Lauf derselben Person, führt es diesen zu Ende.
+  release         nimmt die Vormerkung zurück, wenn Azure DevOps das Anlegen abgelehnt hat.
   reserve         prüft, dass der Projektname frei ist (auch in den Ziel-Subscriptions), und trägt
                   ihn in die Registry im Container des Terraform-States ein
                   (scaffold/registry/<name>.json).
@@ -37,8 +42,8 @@ und Rechteabgabe):
                   bei lockereren Werten ab (policyPath).
   permit          erteilt dieser Pipeline nach createProject die Freigabe (Permit) für das Repo des
                   neuen Projekts; geht das nicht, nennt es den Klick (permitRepository).
-  state           liest aus der Registry, ob das Projekt schon abgegeben ist; setzt seedHandedOver
-                  für check (handOver).
+  state           liest aus der Registry, ob das Projekt schon abgegeben ist (seedHandedOver, für
+                  handOver) und ob ein createProject derselben Person offen ist (seedCreationToken).
   hand-over       gibt nach new die Rechte des Scaffolds in einem Projekt ab, das es selbst angelegt
                   hat (handOver); setzt seedHandOver.
   mark            hält die Abgabe in der Registry fest (handOver).
@@ -63,6 +68,7 @@ import json
 import operator
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -86,6 +92,12 @@ REPOSITORY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Projektnamen in Azure DevOps: ohne \ / : * ? " < > ; # $ { } , + = [ ] | und Steuerzeichen
 PROJECT_PATTERN = re.compile(r"[^\\/:*?\"<>;#${},+=\[\]|\x00-\x1f]{1,64}")
 TEMPLATE_REF_PATTERN = re.compile(r"v\d+\.\d+\.\d+")
+# createProject: Kennung, mit der das Scaffold sein eigenes Projekt nach einem Abbruch wiedererkennt.
+CREATION_TOKEN = re.compile(r"[0-9a-f]{32}")
+# So lange führt eine Wiederholung derselben Person einen abgebrochenen Lauf zu Ende.
+CREATION_DAYS = 7
+CREATION_HELP = ("Eine Wiederholung hilft hier nicht; die Administration prüft Projekt und Eintrag in der Registry "
+                 "(README, Abgebrochenes createProject).")
 COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}")
 GUID_PATTERN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 SCAFFOLD_MARKER = "seed-scaffold:"
@@ -166,6 +178,12 @@ def set_variable(name: str, value: str) -> None:
         print(f"##vso[task.setvariable variable={name}]{clean(value)}", flush=True)
 
 
+def set_secret(name: str, value: str) -> None:
+    """Geheime Variable: Der Agent maskiert den Wert im Log, Skripte bekommen sie nur über env."""
+    if os.environ.get("TF_BUILD"):
+        print(f"##vso[task.setvariable variable={name};issecret=true]{clean(value)}", flush=True)
+
+
 def json_value(data: object) -> str:
     """JSON in einer Zeile für eine Pipeline-Variable: ohne Zeilenumbrüche (json.dumps maskiert
     Steuerzeichen), nur ASCII, und % als \\u0025, weil der Agent %0A, %5D und ähnliche Folgen im
@@ -198,6 +216,8 @@ class AzureDevOps:
         self.token = token
         # Antwort auf den letzten Aufruf, wenn missing_ok sie zu None gemacht hat: Status und Text; sonst leer
         self.refusal = ""
+        # Zahl der Versuche beim letzten Aufruf: Nach einem unklaren Fehler wiederholt request auch Schreibendes.
+        self.attempts = 0
 
     @classmethod
     def from_environment(cls) -> "AzureDevOps":
@@ -211,6 +231,7 @@ class AzureDevOps:
         data = None if body is None else json.dumps(body).encode("utf-8")
         self.refusal = ""
         for attempt in range(1, 6):
+            self.attempts = attempt
             request = urllib.request.Request(url, data=data, method=method, headers={
                 "Authorization": f"Bearer {self.token}",
                 "Content-Type": "application/json",
@@ -325,6 +346,8 @@ class CheckOptions:
     targets: dict[str, str] = field(default_factory=dict)
     # Zeitpunkt der Abgabe laut Registry (state, nur mit handOver); leer: nicht abgegeben
     handed_over: str = ""
+    # createProject: Kennung des offenen Laufs derselben Person (state); leer: keiner
+    creation_token: str = ""
 
 
 def input_problems(options: CheckOptions) -> list[str]:
@@ -504,7 +527,7 @@ def check_not_handed_over(ado: AzureDevOps, options: CheckOptions) -> None:
     log(f"Projekt {project['name']} war abgegeben und ist wieder freigeschaltet.")
 
 
-def run_check(ado: AzureDevOps, options: CheckOptions, central_id: str) -> int:
+def run_check(ado: AzureDevOps, options: CheckOptions, central_id: str, sleep: Callable[[float], None] = time.sleep) -> int:
     check_auth(options.auth)
     problems = input_problems(options)
     if problems:
@@ -513,7 +536,7 @@ def run_check(ado: AzureDevOps, options: CheckOptions, central_id: str) -> int:
     if options.mode == "createProject":
         if options.allowed_projects and not re.fullmatch(options.allowed_projects, options.ado_project):
             fail(f"Projekt {clean(options.ado_project)} ist für das zentrale Scaffold nicht vorgesehen (allowedProjects).")
-        return check_new_project(ado, options, central_id)
+        return check_new_project(ado, options, central_id, sleep)
     project = find_project(ado, options.ado_project)
     if options.allowed_projects and not re.fullmatch(options.allowed_projects, project["name"]):
         fail(f"Projekt {clean(project['name'])} ist für das zentrale Scaffold nicht vorgesehen (allowedProjects).")
@@ -545,9 +568,10 @@ def run_check(ado: AzureDevOps, options: CheckOptions, central_id: str) -> int:
     return 0
 
 
-def check_new_project(ado: AzureDevOps, options: CheckOptions, central_id: str) -> int:
+def check_new_project(ado: AzureDevOps, options: CheckOptions, central_id: str, sleep: Callable[[float], None]) -> int:
     """createProject: Gibt es das Projekt schon, muss die Person dort schon Mitglied sein; sonst
-    nähme das Scaffold sie in ein fremdes Projekt auf."""
+    nähme das Scaffold sie in ein fremdes Projekt auf. Ausnahme: Es stammt nachweislich aus ihrem
+    eigenen abgebrochenen Lauf."""
     problems = connection_problems(ado, central_id, central_id, options.connections)
     if problems:
         fail(*problems)
@@ -558,6 +582,14 @@ def check_new_project(ado: AzureDevOps, options: CheckOptions, central_id: str) 
         # Das Scaffold legt das Projekt an und ist dort Projektadministrator; es nimmt die Person
         # auf (create-project, bei servicePrincipal im selben Lauf auch Terraform).
         set_variable("seedRequesterIsMember", "false")
+        return 0
+    if options.creation_token:
+        require_own_creation(ado, project, options.name, options.creation_token, sleep)
+        log(f"Projekt {project['name']} stammt aus dem abgebrochenen Lauf derselben Person; dieser Lauf führt ihn zu Ende.")
+        set_variable("seedProjectExists", "true")
+        set_variable("seedRequesterIsMember", "false")
+        set_variable("seedProjectId", project["id"])
+        set_variable("seedProjectName", project["name"])
         return 0
     group = f"[{project['name']}]\\{options.member_group}"
     if not is_member(ado, options.requester_id, group):
@@ -582,6 +614,8 @@ class CreateProjectOptions:
     process: str = "Basic"
     dry_run: bool = False
     timeout: int = 300
+    # Kennung aus der Vormerkung (prepare)
+    token: str = ""
 
 
 def project_groups(ado: AzureDevOps, project: dict, missing_ok: bool = False) -> list[dict]:
@@ -621,6 +655,48 @@ def add_member(ado: AzureDevOps, project: dict, requester_id: str, group: str, s
     log(f"Startende Person in {group} aufgenommen.")
 
 
+def creation_description(name: str, token: str) -> str:
+    return f"Sentinel Seed: {name}, angelegt von seed-scaffold (Vorgang {token})"
+
+
+def block_creation(*messages: str) -> None:
+    """Hier hilft keine Wiederholung: Die Administration entscheidet (scaffold-result.json, creation)."""
+    set_variable("seedCreation", "blocked")
+    fail(*messages)
+
+
+def require_own_creation(ado: AzureDevOps, project: dict, name: str, token: str, sleep: Callable[[float], None]) -> None:
+    """Stammt das Projekt aus dem Lauf, der es vorgemerkt hat? Die Kennung entsteht vor dem Anlegen
+    zufällig und kommt mit demselben Aufruf ins Projekt, der es anlegt: Ein anderes Projekt gleichen
+    Namens hat sie nicht. Außerdem muss das Scaffold noch der einzige Projektadministrator sein; sonst
+    hat inzwischen jemand anderes das Projekt übernommen."""
+    if not CREATION_TOKEN.fullmatch(token):
+        fail("Kennung der Vormerkung fehlt oder ist ungültig (scaffold.py prepare).")
+    expected = creation_description(name, token)
+
+    def look() -> dict:
+        return ado.request("GET", f"{ado.org}/_apis/projects/{q(project['id'])}?{API}", missing_ok=True) or {}
+
+    def ready(found: dict) -> bool:
+        return found.get("state") == "wellFormed"
+
+    # Während des Anlegens und kurz danach kann die Beschreibung noch fehlen: erst dann urteilen.
+    current = settled(look, sleep, lambda found: ready(found) and found.get("description") == expected)
+    if not current:
+        fail(f"Projekt {clean(project['name'])} ist gerade nicht lesbar ({ado.refusal}). Den Lauf später wiederholen.")
+    if not ready(current):
+        fail(f"Projekt {clean(project['name'])} ist noch nicht fertig angelegt ({clean(current.get('state', '?'))}). "
+             "Den Lauf später wiederholen.")
+    if current.get("description") != expected:
+        block_creation(f"Das Projekt {clean(project['name'])} gibt es, es stammt aber nicht erkennbar aus dem vorgemerkten Lauf. "
+                       f"Das Scaffold ändert daran nichts. {CREATION_HELP}")
+    me = own_identity(ado)["subject"]
+    container = graph_group(ado, project, PROJECT_ADMINISTRATORS, sleep)["descriptor"]
+    if settled(lambda: set(group_members(ado, container)), sleep, lambda found: found == {me}) != {me}:
+        block_creation(f"Das Projekt {clean(project['name'])} hat inzwischen andere Projektadministratoren als das Scaffold. "
+                       f"Das Scaffold ändert daran nichts. {CREATION_HELP}")
+
+
 def process_template(ado: AzureDevOps, name: str) -> str:
     processes = (ado.request("GET", f"{ado.org}/_apis/process/processes?{API}") or {}).get("value") or []
     match = next((p for p in processes if p.get("name") == name), None) or next((p for p in processes if p.get("isDefault")), None)
@@ -639,7 +715,7 @@ def wait_for_operation(ado: AzureDevOps, operation: dict, timeout: int, sleep: C
         if status in ("failed", "cancelled"):
             fail(f"Projekt anlegen: {status} ({clean(state.get('resultMessage') or '')})")
         if deadline <= 0:
-            fail("Projekt anlegen: Die Operation ist nach fünf Minuten nicht fertig. Den Lauf später wiederholen.")
+            fail("Projekt anlegen: Die Operation ist nach fünf Minuten nicht fertig. Den Lauf später mit denselben Angaben wiederholen; er macht hier weiter.")
         sleep(3)
         deadline -= 3
 
@@ -659,36 +735,55 @@ def run_create_project(ado: AzureDevOps, options: CreateProjectOptions,
         fail(*problems)
     set_variable("seedProjectCreated", "false")
     project = ado.request("GET", f"{ado.org}/_apis/projects/{q(options.project)}?{API}", missing_ok=True)
-    if project:
+    created = False
+    if project and options.token:
+        require_own_creation(ado, project, options.name, options.token, sleep)
+        if options.dry_run:
+            log(f"Projekt {project['name']}: Der abgebrochene Lauf würde zu Ende geführt (dryRun).")
+            return 0
+        log(f"Projekt {project['name']} stammt aus dem abgebrochenen Lauf; es geht dort weiter.")
+        created = True
+    elif project:
         # Nur prüfen: Mitglied ist die Person schon (check); ein fremdes Projekt fasst das Scaffold nicht an.
         log(f"Projekt {project['name']} gibt es schon; nichts angelegt.")
     elif options.dry_run:
         log(f"Projekt {options.project} würde angelegt (dryRun).")
         return 0
     else:
+        if not CREATION_TOKEN.fullmatch(options.token):
+            fail("Vormerkung des Namens fehlt (scaffold.py prepare); nichts angelegt.")
         log("Azure DevOps kennt ein Projekt mit diesem Namen auch dann, wenn das Scaffold es nicht (mehr) sehen darf, etwa "
             "nach der Abgabe; das Anlegen scheitert dann, ohne etwas zu ändern.")
+        template = process_template(ado, options.process)
         operation = ado.request("POST", f"{ado.org}/_apis/projects?{API}", {
             "name": options.project,
-            "description": f"Sentinel Seed: {options.name}, angelegt von seed-scaffold",
+            "description": creation_description(options.name, options.token),
             "visibility": "private",
             "capabilities": {
                 "versioncontrol": {"sourceControlType": "Git"},
-                "processTemplate": {"templateTypeId": process_template(ado, options.process)},
+                "processTemplate": {"templateTypeId": template},
             },
-        })
+        }, missing_ok=True)
+        if operation is None:
+            # Nur eine Ablehnung im ersten Versuch belegt, dass nichts entstanden ist.
+            if ado.attempts <= 1:
+                set_variable("seedCreationRefused", "true")
+            fail(f"Azure DevOps hat das Anlegen von {clean(options.project)} abgelehnt: {ado.refusal}. Ist gerade ein Lauf "
+                 "abgebrochen, legt Azure DevOps das Projekt vielleicht noch an; dann den Lauf in einigen Minuten wiederholen.")
         wait_for_operation(ado, operation, options.timeout, sleep)
         project = settled(lambda: ado.request("GET", f"{ado.org}/_apis/projects/{q(options.project)}?{API}", missing_ok=True), sleep, bool)
         if not project:
-            fail(f"Projekt {clean(options.project)} ist nach dem Anlegen nicht zu sehen ({ado.refusal}).")
+            fail(f"Projekt {clean(options.project)} ist nach dem Anlegen nicht zu sehen ({ado.refusal}). Den Lauf wiederholen.")
         log(f"Projekt {project['name']} angelegt; das Scaffold ist dort Projektadministrator.")
+        created = True
+    if created:
         # Für reserve: Nur Projekte mit diesem Vermerk in der Registry gibt hand-over später ab.
         set_variable("seedProjectCreated", "true")
         try:
             add_member(ado, project, options.requester_id, "Contributors", sleep)
         except ScaffoldError:
             fail(f"Projekt {clean(project['name'])} ist angelegt, aber die startende Person ließ sich nicht als "
-                 "Contributor aufnehmen. Ein Projektadmin nimmt sie auf; danach den Lauf wiederholen.")
+                 "Contributor aufnehmen. Den Lauf mit denselben Angaben wiederholen; er macht hier weiter.")
     url = repository_web_url(ado, project["name"])
     set_variable("seedProjectId", project["id"])
     set_variable("seedProjectName", project["name"])
@@ -1141,6 +1236,12 @@ class ReserveOptions:
     targets: dict[str, str] = field(default_factory=dict)
     # true: create-project hat das Azure-DevOps-Projekt in diesem Lauf angelegt
     created: bool = False
+    # Person, die den Lauf gestartet hat (prepare), und Kennung aus der Vormerkung (reserve)
+    requester_id: str = ""
+    token: str = ""
+
+
+CONDITION_FAILED = re.compile(r"BlobAlreadyExists|ConditionNotMet|already exists|412")
 
 
 class Storage:
@@ -1168,6 +1269,17 @@ class Storage:
             with open(path, encoding="utf-8") as handle:
                 return handle.read()
 
+    def read_version(self, blob: str) -> tuple[str, str] | None:
+        """Inhalt und ETag. Das ETag zuerst: Ändert sich der Blob dazwischen, scheitert das bedingte Schreiben."""
+        if not self.exists(blob):
+            return None
+        result = self._az("show", "--name", blob, "--query", "properties.etag", "-o", "tsv")
+        etag = result.stdout.strip()
+        if result.returncode or not etag:
+            fail(f"{blob} nicht lesbar: {clean(result.stderr.strip())}")
+        content = self.read(blob)
+        return None if content is None else (content, etag)
+
     def any_with_prefix(self, prefix: str) -> bool:
         result = self._az("list", "--prefix", prefix, "--num-results", "1", "--query", "[].name", "-o", "tsv")
         if result.returncode:
@@ -1186,15 +1298,31 @@ class Storage:
 
     def create(self, blob: str, content: str) -> bool:
         """Legt den Blob nur an, wenn es ihn nicht gibt; False, wenn ihn jemand gleichzeitig angelegt hat."""
+        return self._upload_if(blob, content, "--if-none-match", "*")
+
+    def replace_version(self, blob: str, content: str, etag: str) -> bool:
+        """Ersetzt genau diesen Stand; False, wenn ihn jemand inzwischen geändert hat."""
+        return self._upload_if(blob, content, "--overwrite", "true", "--if-match", etag)
+
+    def delete_version(self, blob: str, etag: str) -> bool:
+        """Löscht genau diesen Stand; False, wenn ihn jemand inzwischen geändert hat."""
+        result = self._az("delete", "--name", blob, "--if-match", etag, "-o", "none")
+        if result.returncode == 0:
+            return True
+        if CONDITION_FAILED.search(result.stderr):
+            return False
+        fail(f"{blob} nicht löschbar: {clean(result.stderr.strip())}")
+
+    def _upload_if(self, blob: str, content: str, *condition: str) -> bool:
         with tempfile.TemporaryDirectory() as work:
             path = os.path.join(work, "blob.json")
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(content)
-            result = self._az("upload", "--name", blob, "--file", path, "--if-none-match", "*",
+            result = self._az("upload", "--name", blob, "--file", path, *condition,
                               "--content-type", "application/json", "--no-progress", "-o", "none")
         if result.returncode == 0:
             return True
-        if re.search(r"BlobAlreadyExists|ConditionNotMet|already exists|412", result.stderr):
+        if CONDITION_FAILED.search(result.stderr):
             return False
         fail(f"{blob} nicht schreibbar: {clean(result.stderr.strip())}")
 
@@ -1235,34 +1363,47 @@ def registry_owner(entry: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def run_reserve(options: ReserveOptions, runner: Runner = az_runner) -> int:
-    problems = name_problems(options.name)
-    problems += environment_problems(options.environments) or target_problems(options.environments, options.targets)
-    if problems:
-        fail(*problems)
-    storage = Storage(runner, options.account, options.container)
-    blob = f"{REGISTRY_PREFIX}{options.name}.json"
-    # Immer setzen: Ein beim Start mitgegebener Wert darf nicht stehen bleiben (hand-over).
-    created = options.created and options.mode == "createProject"
-    set_variable("seedProjectCreated", "true" if created else "false")
+def open_creation(owner: dict) -> dict | None:
+    """Vormerkung eines createProject, das noch nicht zu Ende ist: ein Eintrag ohne projectId."""
+    creation = owner.get("creation")
+    return creation if isinstance(creation, dict) and not owner.get("projectId") else None
 
-    def accept_existing(entry: str) -> int:
-        owner = registry_owner(entry)
-        if owner.get("projectId") != options.project_id:
-            fail(f"Der Name {options.name} gehört schon zum Azure-DevOps-Projekt {clean(owner.get('adoProject', '?'))}.")
-        log(f"Name {options.name} ist schon für {options.project_name} eingetragen.")
-        # Nach einer Abgabe hat ein Projektadmin das Scaffold bewusst wieder freigeschaltet; die
-        # Freischaltung nimmt er auch selbst zurück, hand-over fasst das Projekt nicht noch einmal an.
-        if owner.get("createdByScaffold") is True and not owner.get("handedOver"):
-            set_variable("seedProjectCreated", "true")
-        return 0
 
-    existing = storage.read(blob)
-    if existing is not None:
-        return accept_existing(existing)
-    if options.mode == "enableBranchPolicy":
-        warn(f"Name {options.name} steht nicht in der Registry (Projekt ohne zentrales Scaffold eingerichtet?).")
-        return 0
+def creation_until(owner: dict) -> "datetime.datetime | None":
+    try:
+        created = datetime.datetime.strptime(str(owner.get("created")), "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+    return created + datetime.timedelta(days=CREATION_DAYS)
+
+
+def resume_creation(owner: dict, ado_project: str, requester_id: str, now: "datetime.datetime") -> str:
+    """Kennung der offenen Vormerkung, wenn dieser Lauf sie fortsetzen darf: dieselbe Person, dasselbe
+    Projekt und nicht älter als CREATION_DAYS. Sonst Abbruch mit Hinweis für die Administration."""
+    creation = open_creation(owner) or {}
+    token, until = str(creation.get("token", "")), creation_until(owner)
+    what = f"Der Name {clean(owner.get('name', '?'))} ist seit {clean(owner.get('created', '?'))} vorgemerkt (Lauf {clean(owner.get('buildId', '?'))})"
+    if not CREATION_TOKEN.fullmatch(token) or until is None or until - datetime.timedelta(days=CREATION_DAYS) > now + datetime.timedelta(minutes=5):
+        block_creation(f"{what}, der Eintrag ist aber unvollständig. {CREATION_HELP}")
+    if not GUID_PATTERN.fullmatch(requester_id) or str(creation.get("requesterId", "")).lower() != requester_id.lower():
+        block_creation(f"{what}, und zwar von einer anderen Person. Nur sie kann den Lauf wiederholen; sonst einen anderen "
+                       f"Namen wählen. {CREATION_HELP}")
+    if str(owner.get("adoProject", "")).lower() != ado_project.lower():
+        block_creation(f"{what}, und zwar für das Azure-DevOps-Projekt {clean(owner.get('adoProject', '?'))}. Den Lauf mit "
+                       f"diesem adoProject wiederholen oder einen anderen Namen wählen. {CREATION_HELP}")
+    if until <= now:
+        block_creation(f"{what}; nach {CREATION_DAYS} Tagen führt das Scaffold einen abgebrochenen Lauf nicht mehr zu Ende. {CREATION_HELP}")
+    set_variable("seedCreation", "open")
+    set_variable("seedCreationUntil", until.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    set_secret("seedCreationToken", token)
+    return token
+
+
+def now_utc() -> "datetime.datetime":
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def fail_if_taken(storage: Storage, options: ReserveOptions, runner: Runner) -> None:
     taken = []
     if storage.any_with_prefix(f"{options.name}/"):
         taken.append(f"Terraform-State unter {options.name}/")
@@ -1274,6 +1415,123 @@ def run_reserve(options: ReserveOptions, runner: Runner = az_runner) -> int:
         taken.append("Resource Groups " + ", ".join(groups))
     if taken:
         fail(f"Der Name {options.name} ist schon vergeben: " + "; ".join(taken) + ".")
+
+
+def run_prepare(options: ReserveOptions, runner: Runner = az_runner, now: Callable[[], "datetime.datetime"] = now_utc) -> int:
+    """createProject, bevor das Azure-DevOps-Projekt entsteht: Name frei? Dann vormerken. Die Vormerkung
+    sagt nur, wer welches Projekt anlegen wollte. createdByScaffold vergibt erst reserve, wenn das
+    Projekt da ist und die Kennung trägt."""
+    problems = name_problems(options.name)
+    problems += environment_problems(options.environments) or target_problems(options.environments, options.targets)
+    if problems:
+        fail(*problems)
+    # Immer setzen: Beim Start mitgegebene Werte dürfen nicht stehen bleiben.
+    set_secret("seedCreationToken", "")
+    set_variable("seedCreationRefused", "false")
+    storage = Storage(runner, options.account, options.container)
+    blob = f"{REGISTRY_PREFIX}{options.name}.json"
+    found = storage.read_version(blob)
+    if found is None:
+        fail_if_taken(storage, options, runner)
+        if options.project_id or options.dry_run:
+            # Ein vorhandenes Projekt trägt reserve ein; vorzumerken gibt es nur eines, das noch entsteht.
+            log(f"Name {options.name} ist frei{' (dryRun: nicht vorgemerkt)' if options.dry_run else ''}.")
+            return 0
+        if not GUID_PATTERN.fullmatch(options.requester_id):
+            fail("Die Person, die den Lauf gestartet hat, ist nicht bekannt (Build.RequestedForId).")
+        owner = {"name": options.name, "adoProject": options.project_name, "mode": options.mode, "requestedBy": options.requested_by,
+                 "buildId": options.build_id, "created": now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                 "creation": {"token": secrets.token_hex(16), "requesterId": options.requester_id}}
+        if not storage.create(blob, json.dumps(owner, indent=2)):
+            fail(f"Den Namen {options.name} hat gerade ein anderer Lauf eingetragen. Den Lauf wiederholen.")
+        resume_creation(owner, options.project_name, options.requester_id, now())
+        log(f"Name {options.name} für {options.project_name} vorgemerkt ({blob}).")
+        return 0
+    content, etag = found
+    owner = registry_owner(content)
+    if open_creation(owner) is None:
+        if not options.project_id or owner.get("projectId") != options.project_id:
+            fail(f"Der Name {options.name} gehört schon zum Azure-DevOps-Projekt {clean(owner.get('adoProject', '?'))}.")
+        log(f"Name {options.name} ist schon für {options.project_name} eingetragen.")
+        return 0
+    resume_creation(owner, options.project_name, options.requester_id, now())
+    # Der Vermerk hält release davon ab, die Vormerkung unter diesem Lauf wegzunehmen.
+    if not options.dry_run and not storage.replace_version(blob, json.dumps({**owner, "resumedBuildId": options.build_id}, indent=2), etag):
+        fail("Ein anderer Lauf hat die Vormerkung gerade geändert. Den Lauf wiederholen.")
+    log(f"Name {options.name} ist für {options.project_name} vorgemerkt, aus einem abgebrochenen Lauf derselben Person; dieser Lauf führt ihn zu Ende.")
+    return 0
+
+
+def run_release(storage: Storage, name: str, build_id: str, token: str) -> int:
+    """Azure DevOps hat das Anlegen abgelehnt: Dann gibt der Lauf nur seine eigene, neue Vormerkung zurück.
+    Eine übernommene bleibt, denn aus dem früheren Lauf kann noch ein Projekt entstehen."""
+    problems = name_problems(name)
+    if problems:
+        fail(*problems)
+    blob = f"{REGISTRY_PREFIX}{name}.json"
+    content, etag = storage.read_version(blob) or ("", "")
+    owner = registry_owner(content)
+    creation = open_creation(owner)
+    if (not creation or not CREATION_TOKEN.fullmatch(token) or creation.get("token") != token or not build_id
+            or owner.get("buildId") != build_id or "resumedBuildId" in owner or not storage.delete_version(blob, etag)):
+        log("Die Vormerkung bleibt.")
+        return 0
+    set_variable("seedCreation", "released")
+    log(f"Vormerkung von {name} zurückgenommen; es ist kein Projekt entstanden.")
+    return 0
+
+
+def run_reserve(options: ReserveOptions, runner: Runner = az_runner) -> int:
+    problems = name_problems(options.name)
+    problems += environment_problems(options.environments) or target_problems(options.environments, options.targets)
+    if problems:
+        fail(*problems)
+    storage = Storage(runner, options.account, options.container)
+    blob = f"{REGISTRY_PREFIX}{options.name}.json"
+    # Immer setzen: Ein beim Start mitgegebener Wert darf nicht stehen bleiben (hand-over).
+    created = options.created and options.mode == "createProject"
+    set_variable("seedProjectCreated", "true" if created else "false")
+
+    def finish(outcome: int = 0) -> int:
+        if options.mode == "createProject" and not options.dry_run:
+            set_variable("seedCreation", "done")
+        return outcome
+
+    def accept_existing(entry: str) -> int:
+        owner = registry_owner(entry)
+        if open_creation(owner):
+            fail(f"Der Name {options.name} ist für ein createProject vorgemerkt, das nicht zu Ende gelaufen ist (Azure-DevOps-Projekt "
+                 f"{clean(owner.get('adoProject', '?'))}, Lauf {clean(owner.get('buildId', '?'))}). Dieselbe Person wiederholt es mit denselben Angaben.")
+        if owner.get("projectId") != options.project_id:
+            fail(f"Der Name {options.name} gehört schon zum Azure-DevOps-Projekt {clean(owner.get('adoProject', '?'))}.")
+        log(f"Name {options.name} ist schon für {options.project_name} eingetragen.")
+        # Nach einer Abgabe hat ein Projektadmin das Scaffold bewusst wieder freigeschaltet; die
+        # Freischaltung nimmt er auch selbst zurück, hand-over fasst das Projekt nicht noch einmal an.
+        if owner.get("createdByScaffold") is True and not owner.get("handedOver"):
+            set_variable("seedProjectCreated", "true")
+        return finish()
+
+    if created and not options.dry_run:
+        # create-project hat das Projekt angelegt oder als das eigene erkannt: aus der Vormerkung den Eintrag machen.
+        content, etag = storage.read_version(blob) or ("", "")
+        owner = registry_owner(content)
+        creation = open_creation(owner)
+        if creation and CREATION_TOKEN.fullmatch(options.token) and creation.get("token") == options.token:
+            entry = {k: v for k, v in owner.items() if k not in ("creation", "resumedBuildId")}
+            entry.update(adoProject=options.project_name, projectId=options.project_id, repository=options.repository,
+                         buildId=options.build_id, createdByScaffold=True)
+            if storage.replace_version(blob, json.dumps(entry, indent=2), etag):
+                log(f"Name {options.name} für {options.project_name} eingetragen ({blob}).")
+                return finish()
+            # Ein zweiter Lauf derselben Person war schneller; gilt nur, wenn er dasselbe Projekt eingetragen hat.
+
+    existing = storage.read(blob)
+    if existing is not None:
+        return accept_existing(existing)
+    if options.mode == "enableBranchPolicy":
+        warn(f"Name {options.name} steht nicht in der Registry (Projekt ohne zentrales Scaffold eingerichtet?).")
+        return 0
+    fail_if_taken(storage, options, runner)
     if options.dry_run:
         log(f"Name {options.name} ist frei (dryRun: nicht eingetragen).")
         return 0
@@ -1291,7 +1549,7 @@ def run_reserve(options: ReserveOptions, runner: Runner = az_runner) -> int:
     if not storage.create(blob, entry):
         return accept_existing(storage.read(blob) or "")
     log(f"Name {options.name} für {options.project_name} eingetragen ({blob}).")
-    return 0
+    return finish()
 
 
 # --- identity ----------------------------------------------------------------------------------
@@ -2111,12 +2369,21 @@ def run_hand_over(ado: AzureDevOps, central_id: str, project_id: str, requester_
     return 0
 
 
-def run_state(storage: Storage, name: str, ado_project: str) -> int:
-    """Vor check, nur lesend. Gehört der Name einem anderen Projekt, meldet das später reserve."""
+def run_state(storage: Storage, name: str, ado_project: str, mode: str = "new", requester_id: str = "",
+              now: Callable[[], "datetime.datetime"] = now_utc) -> int:
+    """Vor check, nur lesend. Gehört der Name einem anderen Projekt, melden das später prepare und reserve."""
     problems = name_problems(name)
     if problems:
         fail(*problems)
+    if mode == "createProject":
+        # Immer setzen: Beim Start mitgegebene Werte dürfen nicht stehen bleiben.
+        set_secret("seedCreationToken", "")
+        set_variable("seedCreation", "")
+        set_variable("seedCreationUntil", "")
     owner = registry_owner(storage.read(f"{REGISTRY_PREFIX}{name}.json") or "")
+    if mode == "createProject" and open_creation(owner) is not None:
+        resume_creation(owner, ado_project, requester_id, now())
+        log("Ein createProject derselben Person ist noch offen.")
     if owner.get("handedOver") and str(owner.get("adoProject", "")).lower() == ado_project.lower():
         set_variable("seedHandedOver", str(owner["handedOver"]))
         log(f"Projekt {clean(owner['adoProject'])} ist laut Registry seit {clean(owner['handedOver'])} abgegeben.")
@@ -2183,6 +2450,8 @@ def run_result(path: str, env: "dict[str, str] | os._Environ[str]") -> int:
         "firstRun": {"id": value("SEED_FIRST_RUN_ID"), "url": value("SEED_FIRST_RUN_URL")} if value("SEED_FIRST_RUN_ID") else None,
         "permit": value("SEED_PERMIT"),
         "handOver": value("SEED_HAND_OVER"),
+        "creation": {"state": value("SEED_CREATION"), "retryUntil": value("SEED_CREATION_UNTIL") if value("SEED_CREATION") == "open" else None}
+                    if value("SEED_CREATION") else None,
         "versions": {"seed-pipelines": value("SEED_PIPELINES_VERSION"), "seed-template": value("SEED_TEMPLATE_REF"),
                      "seed-terraform": value("SEED_TERRAFORM_VERSION")},
     }
@@ -2213,6 +2482,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     check.add_argument("--auth", default=auth_default)
     check.add_argument("--environments-json", default="[]")
     check.add_argument("--environment-targets-json", default="{}", help="environmentTargets: {env: {subscriptionId}}")
+    check.add_argument("--creation-token", default=os.environ.get("SEED_CREATION_TOKEN", ""), help="offenes createProject derselben Person (state)")
     check.add_argument("--handed-over", default=os.environ.get("SEED_HANDED_OVER", ""),
                        help="Zeitpunkt der Abgabe laut Registry (state)")
 
@@ -2222,7 +2492,28 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     create.add_argument("--requester-id", default=os.environ.get("BUILD_REQUESTEDFORID", ""))
     create.add_argument("--process", default="Basic")
     create.add_argument("--auth", default=auth_default)
+    create.add_argument("--token", default=os.environ.get("SEED_CREATION_TOKEN", ""), help="Kennung aus der Vormerkung (prepare)")
     create.add_argument("--dry-run", action="store_true")
+
+    prepare = sub.add_parser("prepare", help="createProject: Namen prüfen und vormerken, bevor das Projekt entsteht")
+    prepare.add_argument("--name", required=True)
+    prepare.add_argument("--ado-project", required=True)
+    prepare.add_argument("--project-id", default="", help="vorhandenes Projekt (check); leer: entsteht erst")
+    prepare.add_argument("--storage-account", required=True)
+    prepare.add_argument("--container", required=True)
+    prepare.add_argument("--environments-json", default="[]")
+    prepare.add_argument("--environment-targets-json", default="{}")
+    prepare.add_argument("--requested-by", default=os.environ.get("BUILD_REQUESTEDFOR", ""))
+    prepare.add_argument("--requester-id", default=os.environ.get("BUILD_REQUESTEDFORID", ""))
+    prepare.add_argument("--build-id", default=os.environ.get("BUILD_BUILDID", ""))
+    prepare.add_argument("--dry-run", action="store_true")
+
+    release = sub.add_parser("release", help="eigene Vormerkung zurücknehmen, wenn das Anlegen abgelehnt wurde")
+    release.add_argument("--name", required=True)
+    release.add_argument("--storage-account", required=True)
+    release.add_argument("--container", required=True)
+    release.add_argument("--build-id", default=os.environ.get("BUILD_BUILDID", ""))
+    release.add_argument("--token", default=os.environ.get("SEED_CREATION_TOKEN", ""))
 
     reserve = sub.add_parser("reserve", help="Projektname prüfen und in der Registry eintragen")
     reserve.add_argument("--name", required=True)
@@ -2238,6 +2529,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     reserve.add_argument("--build-id", default=os.environ.get("BUILD_BUILDID", ""))
     reserve.add_argument("--project-created", default=os.environ.get("SEED_PROJECT_CREATED", ""),
                          help="true: create-project hat das Projekt in diesem Lauf angelegt")
+    reserve.add_argument("--token", default=os.environ.get("SEED_CREATION_TOKEN", ""), help="Kennung aus der Vormerkung (prepare)")
     reserve.add_argument("--dry-run", action="store_true")
 
     identity = sub.add_parser("identity", help="Projektidentität in Azure (identity) oder ihr Federated Credential (identity federate)")
@@ -2314,6 +2606,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         command.add_argument("--storage-account", required=True)
         command.add_argument("--container", required=True)
     state.add_argument("--ado-project", required=True)
+    state.add_argument("--mode", default="new", choices=MODES)
+    state.add_argument("--requester-id", default=os.environ.get("BUILD_REQUESTEDFORID", ""))
     mark.add_argument("--project-id", required=True)
     mark.add_argument("--build-id", default=os.environ.get("BUILD_BUILDID", ""))
 
@@ -2364,6 +2658,11 @@ def json_object(text: str, what: str) -> dict:
     return data
 
 
+def unset(text: str) -> str:
+    """Eine nicht gesetzte Pipeline-Variable bleibt als "$(name)" stehen."""
+    return "" if text.startswith("$(") else text
+
+
 def targets_from_json(text: str) -> dict[str, str]:
     """environmentTargets ({dev: {subscriptionId: ...}}) als Umgebung -> Subscription-ID."""
     targets = {}
@@ -2380,14 +2679,22 @@ def main(argv: list[str], ado_factory: Callable[[], AzureDevOps] = AzureDevOps.f
     if args.command == "result":
         return run_result(args.output, os.environ)
     if args.command == "state":
-        return run_state(Storage(runner, args.storage_account, args.container), args.name, args.ado_project)
+        return run_state(Storage(runner, args.storage_account, args.container), args.name, args.ado_project, args.mode, args.requester_id)
+    if args.command == "prepare":
+        return run_prepare(ReserveOptions(
+            args.name, "createProject", args.storage_account, args.container, unset(args.project_id), args.ado_project, "",
+            environments_from_json(args.environments_json), args.requested_by, args.build_id, args.dry_run,
+            targets_from_json(args.environment_targets_json), requester_id=args.requester_id), runner)
+    if args.command == "release":
+        return run_release(Storage(runner, args.storage_account, args.container), args.name, args.build_id, unset(args.token))
     if args.command == "mark":
         return run_mark(Storage(runner, args.storage_account, args.container), args.name, args.project_id, args.build_id)
     if args.command == "reserve":
         return run_reserve(ReserveOptions(
             args.name, args.mode, args.storage_account, args.container, args.project_id, args.project_name,
             args.repository, environments_from_json(args.environments_json), args.requested_by, args.build_id,
-            args.dry_run, targets_from_json(args.environment_targets_json), args.project_created == "true"), runner)
+            args.dry_run, targets_from_json(args.environment_targets_json), args.project_created == "true",
+            token=unset(args.token)), runner)
     if args.command == "identity":
         if args.action == "federate":
             return run_federate(FederateOptions(args.name, args.identity_resource_group,
@@ -2405,7 +2712,7 @@ def main(argv: list[str], ado_factory: Callable[[], AzureDevOps] = AzureDevOps.f
     ado = ado_factory()
     if args.command == "create-project":
         return run_create_project(ado, CreateProjectOptions(args.ado_project, args.name, args.requester_id, args.auth,
-                                                            args.process, args.dry_run))
+                                                            args.process, args.dry_run, token=unset(args.token)))
     if args.command == "fill":
         return run_fill(ado, FillOptions(args.project_id, args.repository, args.template_url, args.template_ref,
                                          create_repository=args.auth == "servicePrincipal", dry_run=args.dry_run), git)
@@ -2448,7 +2755,7 @@ def main(argv: list[str], ado_factory: Callable[[], AzureDevOps] = AzureDevOps.f
                                            args.allowed_projects, args.member_group, args.requester_id,
                                            args.connection, args.auth, environments_from_json(args.environments_json),
                                            targets_from_json(args.environment_targets_json),
-                                           "" if args.handed_over.startswith("$(") else args.handed_over), central_id)
+                                           unset(args.handed_over), unset(args.creation_token)), central_id)
     return run_share(ado, central_id, args.project_id, args.connection)
 
 
