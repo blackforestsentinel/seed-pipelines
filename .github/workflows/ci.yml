@@ -27,7 +27,8 @@ jobs:
       - name: Tests der Connector-Prüfung
         shell: pwsh
         run: ./scripts/custom-connector/SeedConnectorCheck.Tests.ps1
-      # Python, das Schritte im Build-Job inline mitbringen (Heredoc im YAML, tests/steps/embedded.py)
+      # Python, das Schritte im Build-Job inline mitbringen (Heredoc im YAML, tests/steps/embedded.py),
+      # und das Skript des Seed-Berichts (braucht PyYAML)
       - name: Tests der Pipeline-Schritte
         run: python3 -m unittest discover -s tests/steps -p "test_*.py" -v
       # Nur Syntax: Die Skripte selbst brauchen Azure und Azure DevOps.
@@ -44,3 +45,14 @@ jobs:
             }
           }
           if ($failed) { exit 1 }
+
+  # Findet der direkte Abgleich mit nuget.org und registry.npmjs.org dasselbe wie dotnet list und
+  # npm audit? Eigener Job, weil er Netz braucht; .NET SDK und npm kommen aus dem Image.
+  advisories:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Seed-Bericht gegen dotnet list und npm audit
+        run: python3 -m unittest discover -s tests/advisories -p "test_*.py" -v
