@@ -1,0 +1,40 @@
+# Vorschau-Beispiel: weitere Webseite neben dem Frontend (additionalSites). Erwartet: im Job build
+# „Weitere Webseiten prüfen“ nach „project.yaml abgleichen“; ein eigener Job site_admin nach build mit
+# npm ci --ignore-scripts und Artefakt web_admin; in deploy_<umgebung> „Webseite admin deployen“ nach
+# „Static Web App deployen“, danach „Deployment-Token der Static Web App verwerfen“ und nach dem
+# Smoke-Test des Frontends „Smoke-Test Webseite admin“. Mit -TemplateParameters
+# @{ validationOnly = 'true' } bleiben Prüfung und Job site_admin ohne Artefakt.
+# Platzhalter: __PROJECT__ und __ENVIRONMENT__ (die Environments <projekt>-<umgebung> und
+# <projekt>-<umgebung>-app müssen im Projekt existieren), __SERVICE_CONNECTION__ (ebenso),
+# __GITHUB_CONNECTION__.
+trigger: none
+pr: none
+
+parameters:
+  - name: validationOnly
+    type: boolean
+    default: false
+
+resources:
+  repositories:
+    - repository: seed
+      type: github
+      name: blackforestsentinel/seed-pipelines
+      ref: refs/heads/main
+      endpoint: __GITHUB_CONNECTION__
+
+extends:
+  template: templates/web-app.yml@seed
+  parameters:
+    project: __PROJECT__
+    serviceConnection: __SERVICE_CONNECTION__
+    terraformState:
+      resourceGroup: rg-preview
+      storageAccount: stpreview
+      container: tfstate
+    environments:
+      - name: __ENVIRONMENT__
+    validationOnly: ${{ parameters.validationOnly }}
+    additionalSites:
+      - name: admin
+        path: admin-seite

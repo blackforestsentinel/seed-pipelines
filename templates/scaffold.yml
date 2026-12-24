@@ -286,7 +286,7 @@ stages:
                   exit 1
                 displayName: Features prüfen
 
-          - ${{ if ne(parameters.operationId, '') }}:
+          - ${{ if ne(trim(parameters.operationId), '') }}:
               - bash: |
                   if [[ ! "$SEED_OPERATION_ID" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]]; then
                     echo "##vso[task.logissue type=error]operationId: eine ULID (26 Zeichen, Großbuchstaben und Ziffern) oder leer."
@@ -295,7 +295,7 @@ stages:
                   echo "Vorgang $SEED_OPERATION_ID"
                 displayName: Vorgangskennung prüfen
                 env:
-                  SEED_OPERATION_ID: ${{ parameters.operationId }}
+                  SEED_OPERATION_ID: ${{ trim(parameters.operationId) }}
 
           - ${{ if eq(parameters.scriptSource, 'self') }}:
               - checkout: self
@@ -790,7 +790,7 @@ stages:
                 continueOnError: true
                 env:
                   SEED_ATTEMPT: $(System.StageAttempt)-$(System.JobAttempt)
-                  SEED_OPERATION_ID: ${{ parameters.operationId }}
+                  SEED_OPERATION_ID: ${{ trim(parameters.operationId) }}
                   SEED_POLICY_COMMIT: $(seedPolicyCommit)
                   SEED_MODE: ${{ parameters.mode }}
                   SEED_DRY_RUN: ${{ lower(parameters.dryRun) }}

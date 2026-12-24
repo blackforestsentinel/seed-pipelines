@@ -44,6 +44,9 @@ extends:
       protectedPath: api/me                       # mit sso: 401 ohne Token erwartet
     # pool: Default                               # eigener Agent-Pool, siehe Eigene Agents
     # frontend: false                             # Projekt ohne Frontend (nur API)
+    # additionalSites:                            # weitere Webseite mit eigener Adresse, siehe unten
+    #   - name: admin
+    #     path: admin-seite
     # extension:                                  # Browser-Erweiterung als zweiter Client, siehe unten
     #   path: extension
     # preBuildSteps:                              # vor dem Restore, etwa privater Feed, siehe unten
@@ -75,7 +78,7 @@ Umgebungen laufen in der Reihenfolge der Liste nacheinander.
 
 Eine Plan-Datei enthält den State samt aller sensiblen Werte im Klartext, etwa den Deployment-Token der Static Web App. Als Artefakt am Lauf könnte sie jeder laden, der die Pipeline lesen darf, und mit dem Token eigene Inhalte auf die Web-App deployen. Der Plan liegt deshalb im Container des Terraform-States unter `plans/<project>/<env>/<Build.BuildId>.tfplan`; dort kommt nur hin, wer auch den State lesen darf. `apply_<env>` lädt ihn von dort und löscht ihn nach dem Apply. Pläne, die nie angewendet werden (Freigabe abgelehnt oder abgelaufen), löscht der nächste Plan derselben Umgebung nach 31 Tagen. Die Deployment-Identität braucht dafür keine weiteren Rechte: `Storage Blob Data Contributor` auf dem Container hat sie aus dem Onboarding. Die Identitäten aus dem [zentralen Scaffold](#scaffold-seed-projekte-in-selbstbedienung) erreichen je Umgebung nur `<project>/<env>.tfstate` und `plans/<project>/<env>/`.
 
-Den Deployment-Token selbst setzt `deploy_<env>` bei jedem Deploy zurück (`az staticwebapp secrets reset-api-key`), unmittelbar bevor er ihn für den Deploy der Static Web App liest. `azurerm_static_web_app` liest den Token beim Plan mit; seine Kopien im State und in Plan-Dateien gelten deshalb nach dem nächsten Deploy der Umgebung nicht mehr. Der neue Token steht nur in einer geheimen Variable des Jobs. Ein anderer Weg, der mit dem Token deployt (etwa eine zweite Pipeline), funktioniert damit nicht mehr.
+Den Deployment-Token selbst setzt `deploy_<env>` bei jedem Deploy zurück (`az staticwebapp secrets reset-api-key`), unmittelbar bevor er ihn für den Deploy der Static Web App liest. `azurerm_static_web_app` liest den Token beim Plan mit; seine Kopien im State und in Plan-Dateien gelten deshalb nach dem nächsten Deploy der Umgebung nicht mehr. Der neue Token steht nur in einer geheimen Variable des Jobs. Ein anderer Weg, der mit dem Token deployt (etwa eine zweite Pipeline), funktioniert damit nicht mehr. Direkt nach dem letzten Deploy dieses Jobs verwirft ein eigener Schritt den Token noch einmal, auch nach einem Fehler oder Abbruch und ohne den neuen zu lesen: Er gilt nur für die Deploy-Schritte. Auf die ausgelieferten Seiten hat das keinen Einfluss.
 
 Bis v0.10.0 lag der Plan als Artefakt `tfplan_<env>` am Lauf. Die Tokens in diesen alten Artefakten werden mit dem ersten Deploy ab v0.15.0 ungültig; wer eine ältere Version nutzt, setzt sie nach dem Umstieg von Hand zurück (`az staticwebapp secrets reset-api-key --name <swa> --resource-group <rg>`). Die übrigen Schlüssel im State (Storage, Application Insights) sind ohne Wirkung, weil die Seed-Module Shared Key und lokale Anmeldung abschalten.
 
@@ -529,6 +532,13 @@ $common = @{
   -TemplateParameters @{ validationOnly = 'true' } `
   -ExpectBuildSteps 'Eigene Deploy-Schritte prüfen', 'dotnet test' `
   -AbsentBuildSteps 'Artefakt worker-image (Beispiel)' -AbsentText 'SEED_PROJECT_YAML'
+# Weitere Webseite: Prüfung der Form im Build, eigener Job, zweiter Deploy, dann Token verwerfen
+./tests/preview/Invoke-SeedPipelinePreview.ps1 @common -YamlPath tests/preview/additional-sites.yml `
+  -ExpectBuildSteps 'project.yaml abgleichen', 'Weitere Webseiten prüfen', 'Artefakt web', `
+    'Fertige Seite prüfen, Prüfsummen', 'Artefakt web_admin' `
+  -ExpectDeploySteps 'Static Web App deployen', 'Webseite admin deployen', `
+    'Deployment-Token der Static Web App verwerfen', 'Smoke-Test Frontend', 'Smoke-Test Webseite admin' `
+  -ExpectText 'job: site_admin'
 # Prüfung des Custom Connectors: nach terraform plan der Job connector_check, vor jeder Freigabe
 ./tests/preview/Invoke-SeedPipelinePreview.ps1 @common -YamlPath tests/preview/custom-connector.yml `
   -TemplateParameters @{ allowBreakingConnectorChanges = 'true' } `
@@ -550,6 +560,7 @@ $common = @{
 - **CORS** (nur mit Frontend): Preflight vom Ursprung der Static Web App ist erlaubt, von einem fremden Ursprung nicht.
 - **Token-Pflicht** (nur mit `sso: true` und `smokeTest.protectedPath`): Die angegebene Function ohne `[AllowAnonymous]` antwortet ohne Token mit 401. Das Template trägt dafür `api/me` ein.
 - **Frontend:** Startseite und `config.json` erreichbar, `Content-Security-Policy`-Header vorhanden und ohne Platzhalter.
+- **Weitere Webseiten** (nur mit `additionalSites`): jede Datei mit dem SHA-256 aus dem Build und alle `globalHeaders`, die Content-Security-Policy im genauen Wortlaut. Bis zu 3 Minuten lang, solange noch die alte Fassung antwortet.
 
 Weitere Prüfungen je Feature kommen als eigener Schritt in `smoke-test.yml`, geschaltet über `condition: eq(variables['feature.<name>'], 'true')`. Der erste Schritt setzt diese Variablen aus `features` in `project.yaml`, das so die einzige Wahrheit bleibt. Projektspezifische Angaben wie Pfade kommen über den Parameter `smokeTest`.
 
@@ -729,6 +740,23 @@ Der Smoke-Test prüft, dass das Frontend einen `Content-Security-Policy`-Header 
 ### Projekt ohne Frontend
 
 Mit `frontend: false` (passend zu `hosting.staticWebApp: none` in `project.yaml`) entfallen der Frontend-Build, `config.json`, das Deployment-Token und der Deploy der Static Web App; der Smoke-Test prüft nur die API. Der Ordner `frontend/` wird nicht gebraucht und darf fehlen. Passen Flag und `project.yaml` nicht zusammen, bricht `build` mit einer Fehlermeldung ab.
+
+### Weitere Webseiten
+
+`additionalSites` rollt neben dem Frontend weitere, unabhängige Webseiten aus, jede mit eigener Adresse und damit eigenem Ursprung im Browser: getrennter Speicher, eigene Content-Security-Policy. Gedacht ist das für kleine Seiten, die nicht mit dem Frontend zusammen ausgeliefert werden sollen. Technisch sind es benannte Umgebungen derselben Static Web App (`https://<app>-<name>.<region>.<n>.azurestaticapps.net`); wie viele der Tarif erlaubt, nennt die Doku von Azure Static Web Apps (Quotas, Staging environments).
+
+```yaml
+additionalSites:
+  - name: admin            # a-z und 0-9, Buchstabe zuerst, höchstens 16 Zeichen
+    path: admin-seite      # eigenes npm-Projekt mit package-lock.json, npm test und npm run build
+    # outputPath: dist     # Ausgabe von npm run build unter path
+```
+
+- **Build:** Jede Seite baut ein eigener Job auf frischem Agent, nach dem Job `build` (dessen npm-Prüfung alle `package-lock.json` im Repo umfasst), mit `npm ci --ignore-scripts`, `npm test` und `npm run build`. `preBuildSteps` und `extraBuildSteps` laufen dort nicht; Pakete aus einem privaten Feed gehen deshalb nicht. Pull Requests bauen und testen die Seiten mit.
+- **Artefakt `web_<name>`:** der Ordner `site/` und daneben `sha256sums.txt` mit jeder Datei. Das Template ändert daran nichts mehr: Es gibt keine `config.json` und keinen Platzhalter `__API_ORIGIN__`. Alle Umgebungen bekommen dieselben Dateien.
+- **Security-Header:** `staticwebapp.config.json` mit `globalHeaders` und einer Content-Security-Policy ist Pflicht, sonst scheitert schon der Build.
+- **Deploy:** im Job des Frontends, unter derselben Freigabe. Danach vergleicht der Smoke-Test die Adresse mit dem Build. Eine Seite, die aus `additionalSites` verschwindet, löscht das Template nicht: `az staticwebapp environment delete --name <app> --environment-name <name>`.
+- **API:** CORS erlaubt nur das Frontend. Ruft eine weitere Seite die API auf, gehört ihr Ursprung in die CORS-Einstellungen des Projekts, für die Anmeldung auch in die Redirect-URIs.
 
 ### Eigene Domains
 

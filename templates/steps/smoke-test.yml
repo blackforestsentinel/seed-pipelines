@@ -11,6 +11,10 @@
 parameters:
   - name: frontend
     type: boolean
+  # Siehe Parameter additionalSites in web-app.yml.
+  - name: additionalSites
+    type: object
+    default: []
   # Siehe Parameter smokeTest in web-app.yml.
   - name: smokeTest
     type: object
@@ -140,3 +144,113 @@ steps:
           fi
           exit 1
         displayName: Smoke-Test Frontend
+
+  # Weitere Webseiten (additionalSites): Jede Datei und jeder Header unter der Adresse müssen dem
+  # Artefakt entsprechen. Erwartet $(Pipeline.Workspace)/web_<name> und die Variable
+  # site_host_<name>; beides kommt aus web-app.yml.
+  - ${{ each site in parameters.additionalSites }}:
+      - bash: |
+          set -euo pipefail
+          python3 - <<'PY'
+          # additional-site-smoke
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          CONFIG = "staticwebapp.config.json"
+
+
+          def clean(text):
+              return re.sub(r"[\x00-\x1f\x7f]", " ", str(text)).replace("##vso[", "##vso_[")
+
+
+          class SameHost(urllib.request.HTTPRedirectHandler):
+              # /index.html leitet auf / um; auf einen anderen Host nie.
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if urllib.parse.urlsplit(newurl)[:2] != urllib.parse.urlsplit(req.full_url)[:2]:
+                      raise urllib.error.URLError(f"Weiterleitung auf {newurl}")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+          def fetch(url):
+              request = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "seed-pipelines"})
+              with urllib.request.build_opener(SameHost).open(request, timeout=20) as response:
+                  return response.read(), response.headers
+
+
+          def expected_files(folder):
+              lines = (folder / "sha256sums.txt").read_text(encoding="utf-8").splitlines()
+              return {name: digest for digest, name in (line.split("  ", 1) for line in lines)}
+
+
+          def header_errors(config, headers):
+              # Header, die eine Route selbst setzt, können je Pfad abweichen und zählen hier nicht.
+              routes = {k.lower() for route in config.get("routes") or [] for k in route.get("headers") or {}}
+              errors = []
+              for name, value in (config.get("globalHeaders") or {}).items():
+                  if name.lower() in routes and name.lower() != "content-security-policy":
+                      continue
+                  found = ", ".join(headers.get_all(name) or [])
+                  if found != value:
+                      errors.append(f"Header {name} ist „{found}“ statt „{value}“")
+              return errors
+
+
+          def compare(base, folder, files, fetch=fetch):
+              # Abweichungen je Datei; "" steht für die Startseite samt Headern.
+              config = json.loads((folder / "site" / CONFIG).read_text(encoding="utf-8"))
+              errors = {}
+              for name in files:
+                  try:
+                      body, headers = fetch(f"{base}/{urllib.parse.quote(name)}")
+                  except (OSError, ValueError) as error:
+                      errors[name] = [f"/{name}: {error}"]
+                      continue
+                  found = []
+                  if hashlib.sha256(body).hexdigest() != files[name]:
+                      found.append("Inhalt weicht vom Build ab")
+                  if name == "" or name.endswith(".html"):
+                      found += header_errors(config, headers)
+                  if found:
+                      errors[name] = [f"/{name}: {entry}" for entry in found]
+              return errors
+
+
+          def run(host, folder, fetch=fetch, sleep=time.sleep, attempts=18):
+              if not re.fullmatch(r"[a-z0-9][a-z0-9.-]+", host):
+                  return ["Adresse der Webseite unbekannt; az staticwebapp environment show hat keine geliefert."]
+              files = expected_files(folder)
+              # Die Konfiguration selbst liefert Azure nicht aus; ihre Header prüft header_errors.
+              files.pop(CONFIG, None)
+              total = len(files)
+              pending = {"": files["index.html"], **files}
+              for attempt in range(1, attempts + 1):
+                  errors = compare(f"https://{host}", folder, pending, fetch)
+                  if not errors:
+                      print(f"https://{host}: {total} Dateien und die Header wie im Build.")
+                      return []
+                  # Direkt nach dem Deploy antwortet teils noch die alte Fassung.
+                  pending = {name: pending[name] for name in errors}
+                  if attempt < attempts:
+                      sleep(10)
+              return [entry for entries in errors.values() for entry in entries]
+
+
+          if __name__ == "__main__":
+              found = run(os.environ["SEED_SITE_HOST"].strip(), Path(os.environ["SEED_SITE_DIR"]))
+              for message in found[:20]:
+                  print(f"##vso[task.logissue type=error]{clean(message)}")
+              sys.exit(1 if found else 0)
+          PY
+        displayName: Smoke-Test Webseite ${{ site.name }}
+        timeoutInMinutes: 15
+        env:
+          SEED_SITE_HOST: $(site_host_${{ site.name }})
+          SEED_SITE_DIR: $(Pipeline.Workspace)/web_${{ site.name }}
