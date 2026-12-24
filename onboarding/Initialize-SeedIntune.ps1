@@ -112,7 +112,7 @@ param(
     [string] $Repository = 'seed-tenant',
     [string] $PipelineName = 'seed-intune',
     [string] $DefaultBranch = 'main',
-    [string] $SeedPipelinesVersion = 'v0.26.0',
+    [string] $SeedPipelinesVersion = 'v0.26.1',
     [string[]] $AllowedBranches = @(),
     [string[]] $TemplateRefs = @('refs/tags/v*'),
     [ValidateRange(1, 10)] [int] $MinimumReviewers = 1,
