@@ -954,7 +954,7 @@ python3 seed/scripts/scaffold/vendor.py verify --remote --at origin/<branch>
 
 `update` ersetzt `seed/` durch genau den Inhalt des Tags und hält Repo, Tag, Commit und Git-Tree in `seed.lock.json` fest. `verify` vergleicht den Tree: Eine geänderte, fehlende oder zusätzliche Datei fällt auf, mit `--remote` auch eine angepasste `seed.lock.json` und ein verschobener Tag. Für das Review am besten das Skript aus einem eigenen Checkout von seed-pipelines nehmen, nicht das aus dem geprüften Branch.
 
-An der Service Connection des Scaffolds bleibt die Branch-Prüfung, erlaubt ist dann nur noch `refs/heads/main`. Die Prüfung „Required template“ entfällt: Sie bezieht sich auf ein Template in einem anderen Repo. Ihre Aufgabe übernehmen die Branch-Policy des Scaffold-Repos und die Pipeline-Berechtigung der Service Connection.
+An der Service Connection des Scaffolds bleibt die Branch-Prüfung, erlaubt ist dann nur noch `refs/heads/main`. Die Prüfung „Required template“ entfällt: Sie bezieht sich auf ein Template in einem anderen Repo. Ihre Aufgabe übernehmen die Branch-Policy des Scaffold-Repos und die Pipeline-Berechtigung der Service Connection. Ein erneuter Lauf von `Initialize-SeedTenant.ps1 -CentralScaffold` setzt beide Prüfungen auf die Fassung mit Tag zurück; danach wieder umstellen.
 
 #### Regeldatei
 
