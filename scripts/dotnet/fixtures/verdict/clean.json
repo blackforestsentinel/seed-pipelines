@@ -1,0 +1,23 @@
+{
+  "description": "Keine Advisory trifft: beide Prüfungen in Ordnung. Die erste behobene Version gehört nicht zum Bereich.",
+  "today": "2027-03-15",
+  "rules": {"version": 1, "block": ["high", "critical"], "expired": "block"},
+  "packages": {
+    "nuget": [
+      ["Example.Json", "2.0.0", "direct", ["Api"]]
+    ],
+    "npm": [
+      ["example-lib", "1.2.3", "direct", ["frontend"]]
+    ]
+  },
+  "advisories": [
+    {"ecosystem": "nuget", "package": "Example.Json", "advisory": "GHSA-aaaa-aaaa-aaaa", "url": "https://github.com/advisories/GHSA-aaaa-aaaa-aaaa", "severity": "high", "range": "(, 2.0.0)", "affects": []},
+    {"ecosystem": "npm", "package": "example-lib", "advisory": "GHSA-bbbb-bbbb-bbbb", "url": "https://github.com/advisories/GHSA-bbbb-bbbb-bbbb", "severity": "high", "range": "<1.2.3", "affects": []}
+  ],
+  "exceptions": [],
+  "expected": {
+    "nuget": "ok",
+    "npm": "ok",
+    "findings": []
+  }
+}

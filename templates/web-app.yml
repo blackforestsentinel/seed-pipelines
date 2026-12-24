@@ -441,6 +441,7 @@ stages:
             parameters:
               solution: ${{ parameters.apiSolution }}
               stateFile: $(Agent.TempDirectory)/seed-package-checks.json
+              reportFile: $(Agent.TempDirectory)/seed-report-nuget.json
           # Node für Frontend und Browser-Erweiterung, schon hier für die Prüfung der npm-Pakete
           - ${{ if or(parameters.frontend, parameters.extension.path) }}:
               - task: UseNode@1
@@ -453,6 +454,14 @@ stages:
           - template: steps/npm-checks.yml
             parameters:
               stateFile: $(Agent.TempDirectory)/seed-package-checks.json
+              reportFile: $(Agent.TempDirectory)/seed-report-npm.json
+          # Seed-Bericht als Artefakt, nur auf main. Vor dem Build, damit ein Fehler dort ihn nicht
+          # verhindert; auch nach einer gescheiterten Prüfung, ohne Einfluss auf das Ergebnis.
+          - ${{ if and(eq(variables['Build.SourceBranch'], 'refs/heads/main'), not(or(eq(variables['Build.Reason'], 'PullRequest'), parameters.validationOnly))) }}:
+              - template: steps/seed-report.yml
+                parameters:
+                  nugetPart: $(Agent.TempDirectory)/seed-report-nuget.json
+                  npmPart: $(Agent.TempDirectory)/seed-report-npm.json
           # Eigener Build, weil dotnet test (Microsoft.Testing.Platform) -warnaserror an die Tests gäbe
           # statt an MSBuild. Welche Warnungen trotzdem Warnungen bleiben und warum: README, Prüfungen
           # im Build; dotnet publish nutzt dieselbe Liste.

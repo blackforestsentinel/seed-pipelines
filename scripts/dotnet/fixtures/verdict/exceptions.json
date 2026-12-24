@@ -1,0 +1,38 @@
+{
+  "description": "Ausnahmen gelten je Advisory für NuGet und npm zusammen, als Kennung oder URL, ohne Groß und klein. Ein Eintrag für Vorabversionen deckt keine Lücke.",
+  "today": "2027-03-15",
+  "rules": {"version": 1, "block": ["high", "critical"], "expired": "block"},
+  "packages": {
+    "nuget": [
+      ["Example.ById", "1.0.0", "direct", ["Api"]],
+      ["Example.ByUrl", "1.0.0", "direct", ["Api"]],
+      ["Example.Open", "1.0.0", "direct", ["Api"]]
+    ],
+    "npm": [
+      ["example-shared", "1.0.0", "direct", ["frontend"]]
+    ]
+  },
+  "advisories": [
+    {"ecosystem": "nuget", "package": "Example.ById", "advisory": "GHSA-aaaa-aaaa-aaaa", "url": "https://github.com/advisories/GHSA-aaaa-aaaa-aaaa", "severity": "high", "range": "(, 2.0.0)", "affects": ["1.0.0"]},
+    {"ecosystem": "nuget", "package": "Example.ByUrl", "advisory": "GHSA-bbbb-bbbb-bbbb", "url": "https://github.com/advisories/GHSA-bbbb-bbbb-bbbb", "severity": "critical", "range": "(, 2.0.0)", "affects": ["1.0.0"]},
+    {"ecosystem": "nuget", "package": "Example.Open", "advisory": "GHSA-cccc-cccc-cccc", "url": "https://github.com/advisories/GHSA-cccc-cccc-cccc", "severity": "high", "range": "(, 2.0.0)", "affects": ["1.0.0"]},
+    {"ecosystem": "npm", "package": "example-shared", "advisory": "GHSA-aaaa-aaaa-aaaa", "url": "https://github.com/advisories/GHSA-aaaa-aaaa-aaaa", "severity": "high", "range": "<2.0.0", "affects": ["1.0.0"]},
+    {"ecosystem": "npm", "package": "example-shared", "advisory": "GHSA-dddd-dddd-dddd", "url": "https://github.com/advisories/GHSA-dddd-dddd-dddd", "severity": "high", "range": "<2.0.0", "affects": ["1.0.0"]}
+  ],
+  "exceptions": [
+    {"kind": "advisory", "id": "ghsa-AAAA-aaaa-aaaa", "reason": "Grund für den gemeinsamen Testfall", "expires": "2027-06-01"},
+    {"kind": "advisory", "id": "https://github.com/advisories/GHSA-bbbb-bbbb-bbbb", "reason": "Grund für den gemeinsamen Testfall", "expires": "2027-06-01"},
+    {"kind": "prerelease", "id": "Example.Open", "reason": "Grund für den gemeinsamen Testfall", "expires": "2027-06-01"}
+  ],
+  "expected": {
+    "nuget": "findings",
+    "npm": "findings",
+    "findings": [
+      {"ecosystem": "nuget", "package": "Example.ById", "version": "1.0.0", "advisory": "GHSA-aaaa-aaaa-aaaa", "severity": "high", "blocks": false},
+      {"ecosystem": "nuget", "package": "Example.ByUrl", "version": "1.0.0", "advisory": "GHSA-bbbb-bbbb-bbbb", "severity": "critical", "blocks": false},
+      {"ecosystem": "nuget", "package": "Example.Open", "version": "1.0.0", "advisory": "GHSA-cccc-cccc-cccc", "severity": "high", "blocks": true},
+      {"ecosystem": "npm", "package": "example-shared", "version": "1.0.0", "advisory": "GHSA-aaaa-aaaa-aaaa", "severity": "high", "blocks": false},
+      {"ecosystem": "npm", "package": "example-shared", "version": "1.0.0", "advisory": "GHSA-dddd-dddd-dddd", "severity": "high", "blocks": true}
+    ]
+  }
+}

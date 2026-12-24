@@ -1,0 +1,67 @@
+# Seed-Bericht im Build-Job auf main, nach den Paketprüfungen und vor dotnet build (README,
+# Seed-Bericht): seed-report.json mit Paketliste, Funden, Ausnahmen und Seed-Versionen als Artefakt
+# seed-report. Damit lassen sich neue Lücken später ohne neuen Build erkennen.
+#
+# Läuft auch nach einer gescheiterten Prüfung (succeededOrFailed) und ändert das Ergebnis des Builds
+# nicht: Das Skript endet immer mit 0, und ohne Datei entfällt das Artefakt. Nur wenn der Artefaktdienst
+# selbst ausfällt, zeigt der Lauf wegen continueOnError „mit Problemen“ und läuft weiter.
+#
+# Ein Artefaktname lässt sich je Lauf nur einmal vergeben. Ein erneuter Versuch des Jobs heißt deshalb
+# seed-report-<Stage-Versuch>-<Job-Versuch>; es gilt der Bericht mit dem jüngsten generatedAt.
+#
+# Die Logik steht in scripts/dotnet/checks.py (Unterbefehl report, mit Tests).
+parameters:
+  - name: projectYaml
+    type: string
+    default: project.yaml
+  # reportFile von steps/dotnet-checks.yml und steps/npm-checks.yml
+  - name: nugetPart
+    type: string
+  - name: npmPart
+    type: string
+  # Wie in steps/seed-versions.yml: ref der Repository-Ressource seed, von web-app.yml als Variable gesetzt
+  - name: pipelinesRef
+    type: string
+    default: $(seedPipelinesRef)
+
+steps:
+  - bash: |
+      # Ohne set -e: Kein Fehler hier darf den Build aufhalten.
+      # PyYAML wie in steps/dotnet-checks.yml: notfalls das python3 des Systems.
+      python=python3
+      if ! python3 -c 'import yaml' 2> /dev/null && [ -x /usr/bin/python3 ]; then
+        python=/usr/bin/python3
+      fi
+      directory="$SEED_TEMP/seed-report"
+      rm -rf "$directory"
+      mkdir -p "$directory"
+      "$python" "$SEED_CHECKS" report --project-yaml "$SEED_PROJECT_YAML" \
+        --nuget-part "$SEED_NUGET_PART" --npm-part "$SEED_NPM_PART" --output "$directory/seed-report.json"
+      if [ -s "$directory/seed-report.json" ]; then
+        name=seed-report
+        if [ "$SEED_ATTEMPT" != 1-1 ]; then
+          name="seed-report-$SEED_ATTEMPT"
+        fi
+        echo "##vso[task.setvariable variable=seedReportArtifact]$name"
+      else
+        echo "Kein Seed-Bericht, das Artefakt entfällt."
+      fi
+      exit 0
+    displayName: Seed-Bericht
+    condition: succeededOrFailed()
+    continueOnError: true
+    env:
+      SEED_CHECKS: $(Pipeline.Workspace)/seed/scripts/dotnet/checks.py
+      SEED_TEMP: $(Agent.TempDirectory)
+      SEED_ATTEMPT: $(System.StageAttempt)-$(System.JobAttempt)
+      SEED_PROJECT_YAML: ${{ parameters.projectYaml }}
+      SEED_NUGET_PART: ${{ parameters.nugetPart }}
+      SEED_NPM_PART: ${{ parameters.npmPart }}
+      SEED_PIPELINES_REF: ${{ parameters.pipelinesRef }}
+
+  - publish: $(Agent.TempDirectory)/seed-report
+    artifact: $(seedReportArtifact)
+    displayName: Artefakt seed-report
+    condition: and(succeededOrFailed(), ne(variables['seedReportArtifact'], ''))
+    continueOnError: true
+    timeoutInMinutes: 5

@@ -1,0 +1,47 @@
+{
+  "description": "High und Critical halten auf, auch transitiv; Low, Moderate und unbekannte Schwere nicht. Paketnamen bei NuGet ohne Groß und klein.",
+  "today": "2027-03-15",
+  "rules": {"version": 1, "block": ["high", "critical"], "expired": "block"},
+  "packages": {
+    "nuget": [
+      ["Example.Critical", "1.0.0", "direct", ["Api"]],
+      ["Example.High", "1.0.0", "transitive", ["Api", "Api.Tests"]],
+      ["Example.Low", "1.0.0", "direct", ["Api"]],
+      ["Example.Moderate", "1.0.0", "direct", ["Api"]]
+    ],
+    "npm": [
+      ["example-critical", "1.0.0", "transitive", ["frontend"]],
+      ["example-high", "1.0.0", "direct", ["frontend"]],
+      ["example-info", "1.0.0", "direct", ["frontend"]],
+      ["example-low", "1.0.0", "direct", ["frontend"]],
+      ["example-moderate", "1.0.0", "direct", ["frontend"]]
+    ]
+  },
+  "advisories": [
+    {"ecosystem": "nuget", "package": "example.critical", "advisory": "GHSA-aaaa-aaaa-aaaa", "url": "https://github.com/advisories/GHSA-aaaa-aaaa-aaaa", "severity": "critical", "range": "(, 1.0.0]", "affects": ["1.0.0"]},
+    {"ecosystem": "nuget", "package": "example.high", "advisory": "GHSA-bbbb-bbbb-bbbb", "url": "https://github.com/advisories/GHSA-bbbb-bbbb-bbbb", "severity": "high", "range": "[1.0.0, 1.0.0]", "affects": ["1.0.0"]},
+    {"ecosystem": "nuget", "package": "example.low", "advisory": "GHSA-cccc-cccc-cccc", "url": "https://github.com/advisories/GHSA-cccc-cccc-cccc", "severity": "low", "range": "(, 2.0.0)", "affects": ["1.0.0"]},
+    {"ecosystem": "nuget", "package": "example.moderate", "advisory": "GHSA-dddd-dddd-dddd", "url": "https://github.com/advisories/GHSA-dddd-dddd-dddd", "severity": "moderate", "range": "(, 2.0.0)", "affects": ["1.0.0"]},
+    {"ecosystem": "npm", "package": "example-critical", "advisory": "GHSA-eeee-eeee-eeee", "url": "https://github.com/advisories/GHSA-eeee-eeee-eeee", "severity": "critical", "range": "<=1.0.0", "affects": ["1.0.0"]},
+    {"ecosystem": "npm", "package": "example-high", "advisory": "GHSA-ffff-ffff-ffff", "url": "https://github.com/advisories/GHSA-ffff-ffff-ffff", "severity": "high", "range": ">=1.0.0 <1.0.1", "affects": ["1.0.0"]},
+    {"ecosystem": "npm", "package": "example-info", "advisory": "GHSA-gggg-gggg-gggg", "url": "https://github.com/advisories/GHSA-gggg-gggg-gggg", "severity": "info", "range": "<2.0.0", "affects": ["1.0.0"]},
+    {"ecosystem": "npm", "package": "example-low", "advisory": "GHSA-hhhh-hhhh-hhhh", "url": "https://github.com/advisories/GHSA-hhhh-hhhh-hhhh", "severity": "low", "range": "<2.0.0", "affects": ["1.0.0"]},
+    {"ecosystem": "npm", "package": "example-moderate", "advisory": "GHSA-jjjj-jjjj-jjjj", "url": "https://github.com/advisories/GHSA-jjjj-jjjj-jjjj", "severity": "moderate", "range": "<2.0.0", "affects": ["1.0.0"]}
+  ],
+  "exceptions": [],
+  "expected": {
+    "nuget": "findings",
+    "npm": "findings",
+    "findings": [
+      {"ecosystem": "nuget", "package": "Example.Critical", "version": "1.0.0", "advisory": "GHSA-aaaa-aaaa-aaaa", "severity": "critical", "blocks": true},
+      {"ecosystem": "nuget", "package": "Example.High", "version": "1.0.0", "advisory": "GHSA-bbbb-bbbb-bbbb", "severity": "high", "blocks": true},
+      {"ecosystem": "nuget", "package": "Example.Low", "version": "1.0.0", "advisory": "GHSA-cccc-cccc-cccc", "severity": "low", "blocks": false},
+      {"ecosystem": "nuget", "package": "Example.Moderate", "version": "1.0.0", "advisory": "GHSA-dddd-dddd-dddd", "severity": "moderate", "blocks": false},
+      {"ecosystem": "npm", "package": "example-critical", "version": "1.0.0", "advisory": "GHSA-eeee-eeee-eeee", "severity": "critical", "blocks": true},
+      {"ecosystem": "npm", "package": "example-high", "version": "1.0.0", "advisory": "GHSA-ffff-ffff-ffff", "severity": "high", "blocks": true},
+      {"ecosystem": "npm", "package": "example-info", "version": "1.0.0", "advisory": "GHSA-gggg-gggg-gggg", "severity": "info", "blocks": false},
+      {"ecosystem": "npm", "package": "example-low", "version": "1.0.0", "advisory": "GHSA-hhhh-hhhh-hhhh", "severity": "low", "blocks": false},
+      {"ecosystem": "npm", "package": "example-moderate", "version": "1.0.0", "advisory": "GHSA-jjjj-jjjj-jjjj", "severity": "moderate", "blocks": false}
+    ]
+  }
+}

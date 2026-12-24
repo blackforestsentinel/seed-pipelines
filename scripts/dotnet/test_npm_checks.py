@@ -145,11 +145,14 @@ build:
   prereleasePackages:
     - name: UUID
       reason: Nur die Beta kann X, die stabile Version folgt.
+      expires: 2099-12-31
   ignoreAdvisories:
     - id: GHSA-rxv8-25v2-qmq8
       reason: Kein Single-Fetch, das Frontend läuft als SPA.
+      expires: 2099-12-31
     - id: https://github.com/advisories/GHSA-cph5-m8f7-6c5x
       reason: Nur feste URLs, keine Eingaben von außen.
+      expires: 2099-12-31
 """
         log, out, _ = self.vulnerable(text)
         # lodash bleibt Fehler; axios und react-router behalten nur Low und Moderate.
@@ -205,6 +208,7 @@ build:
   ignoreAdvisories:
     - id: GHSA-aaaa-bbbb-cccc
       reason: Wird hier nicht mehr gefunden, zum Test.
+      expires: 2099-12-31
 """
 
     def setUp(self):
@@ -357,7 +361,7 @@ class ProjectTests(Work):
     def test_unreadable_lock(self):
         self.write("frontend/package-lock.json", "{ kaputt")
         log, out, fake = self.check(text="project: x\nbuild:\n  ignoreAdvisories:\n    - id: GHSA-aaaa-bbbb-cccc\n"
-                                          "      reason: Zum Test der offenen Prüfung.\n")
+                                          "      reason: Zum Test der offenen Prüfung.\n      expires: 2099-12-31\n")
         self.assertEqual((log.errors, log.warnings), (0, 1), out)
         self.assertIn("frontend/package-lock.json nicht lesbar", out)
         self.assertIn("bleibt offen", out)
@@ -394,9 +398,11 @@ build:
   prereleasePackages:
     - name: Example.Preview
       reason: NuGet-Vorabversion, die nur X kann.
+      expires: 2099-12-31
   ignoreAdvisories:
     - id: GHSA-5crp-9r3c-p9vr
       reason: Betrifft nur Eingaben, die die API nicht annimmt.
+      expires: 2099-12-31
 """
 
     def setUp(self):
@@ -424,7 +430,7 @@ build:
         log, out, _ = self.check(text=self.TEXT, state_file=str(self.state))
         self.assertEqual(log.warnings, 2, out)
         self.assertIn("Warnung: ", out)
-        self.assertIn(":7: build.ignoreAdvisories nennt GHSA-5crp-9r3c-p9vr, die Prüfung (NuGet und npm) findet "
+        self.assertIn(":8: build.ignoreAdvisories nennt GHSA-5crp-9r3c-p9vr, die Prüfung (NuGet und npm) findet "
                       "diese Lücke nicht mehr.", out)
 
     def test_entry_used_by_npm_only(self):

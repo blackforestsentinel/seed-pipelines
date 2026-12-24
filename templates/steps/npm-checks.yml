@@ -23,6 +23,10 @@ parameters:
   - name: stateFile
     type: string
     default: ''
+  # Datei für das Ergebnis dieser Prüfung im Seed-Bericht (npmPart in steps/seed-report.yml); leer: keine.
+  - name: reportFile
+    type: string
+    default: ''
 
 steps:
   - bash: |
@@ -36,8 +40,12 @@ steps:
       if [ -n "$SEED_STATE_FILE" ]; then
         set -- --state-file "$SEED_STATE_FILE"
       fi
+      if [ -n "$SEED_REPORT_FILE" ]; then
+        set -- "$@" --report-file "$SEED_REPORT_FILE"
+      fi
       "$python" "$(Pipeline.Workspace)/seed/scripts/dotnet/checks.py" npm --project-yaml "$SEED_PROJECT_YAML" "$@"
     displayName: npm-Pakete prüfen
     env:
       SEED_PROJECT_YAML: ${{ parameters.projectYaml }}
       SEED_STATE_FILE: ${{ parameters.stateFile }}
+      SEED_REPORT_FILE: ${{ parameters.reportFile }}

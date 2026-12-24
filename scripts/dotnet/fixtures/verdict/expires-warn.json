@@ -1,0 +1,45 @@
+{
+  "description": "Dieselben Ausnahmen mit rules.expired = warn: Abgelaufene gelten weiter.",
+  "today": "2027-03-15",
+  "rules": {"version": 1, "block": ["high", "critical"], "expired": "warn"},
+  "packages": {
+    "nuget": [
+      ["Example.Fourteen", "1.0.0", "direct", ["Api"]],
+      ["Example.None", "1.0.0", "direct", ["Api"]],
+      ["Example.Today", "1.0.0", "direct", ["Api"]],
+      ["Example.Yesterday", "1.0.0", "direct", ["Api"]]
+    ],
+    "npm": [
+      ["example-moderate", "1.0.0", "direct", ["frontend"]],
+      ["example-yesterday", "1.0.0", "direct", ["frontend"]]
+    ]
+  },
+  "advisories": [
+    {"ecosystem": "nuget", "package": "Example.Fourteen", "advisory": "GHSA-aaaa-aaaa-aaaa", "url": "https://github.com/advisories/GHSA-aaaa-aaaa-aaaa", "severity": "high", "range": "(, 2.0.0)", "affects": ["1.0.0"]},
+    {"ecosystem": "nuget", "package": "Example.None", "advisory": "GHSA-bbbb-bbbb-bbbb", "url": "https://github.com/advisories/GHSA-bbbb-bbbb-bbbb", "severity": "high", "range": "(, 2.0.0)", "affects": ["1.0.0"]},
+    {"ecosystem": "nuget", "package": "Example.Today", "advisory": "GHSA-cccc-cccc-cccc", "url": "https://github.com/advisories/GHSA-cccc-cccc-cccc", "severity": "high", "range": "(, 2.0.0)", "affects": ["1.0.0"]},
+    {"ecosystem": "nuget", "package": "Example.Yesterday", "advisory": "GHSA-dddd-dddd-dddd", "url": "https://github.com/advisories/GHSA-dddd-dddd-dddd", "severity": "high", "range": "(, 2.0.0)", "affects": ["1.0.0"]},
+    {"ecosystem": "npm", "package": "example-moderate", "advisory": "GHSA-eeee-eeee-eeee", "url": "https://github.com/advisories/GHSA-eeee-eeee-eeee", "severity": "moderate", "range": "<2.0.0", "affects": ["1.0.0"]},
+    {"ecosystem": "npm", "package": "example-yesterday", "advisory": "GHSA-ffff-ffff-ffff", "url": "https://github.com/advisories/GHSA-ffff-ffff-ffff", "severity": "critical", "range": "<2.0.0", "affects": ["1.0.0"]}
+  ],
+  "exceptions": [
+    {"kind": "advisory", "id": "GHSA-aaaa-aaaa-aaaa", "reason": "Grund für den gemeinsamen Testfall", "expires": "2027-03-29"},
+    {"kind": "advisory", "id": "GHSA-bbbb-bbbb-bbbb", "reason": "Grund für den gemeinsamen Testfall", "expires": null},
+    {"kind": "advisory", "id": "GHSA-cccc-cccc-cccc", "reason": "Grund für den gemeinsamen Testfall", "expires": "2027-03-15"},
+    {"kind": "advisory", "id": "GHSA-dddd-dddd-dddd", "reason": "Grund für den gemeinsamen Testfall", "expires": "2027-03-14"},
+    {"kind": "advisory", "id": "GHSA-eeee-eeee-eeee", "reason": "Grund für den gemeinsamen Testfall", "expires": "2027-03-14"},
+    {"kind": "advisory", "id": "GHSA-ffff-ffff-ffff", "reason": "Grund für den gemeinsamen Testfall", "expires": "2027-03-14"}
+  ],
+  "expected": {
+    "nuget": "findings",
+    "npm": "findings",
+    "findings": [
+      {"ecosystem": "nuget", "package": "Example.Fourteen", "version": "1.0.0", "advisory": "GHSA-aaaa-aaaa-aaaa", "severity": "high", "blocks": false},
+      {"ecosystem": "nuget", "package": "Example.None", "version": "1.0.0", "advisory": "GHSA-bbbb-bbbb-bbbb", "severity": "high", "blocks": false},
+      {"ecosystem": "nuget", "package": "Example.Today", "version": "1.0.0", "advisory": "GHSA-cccc-cccc-cccc", "severity": "high", "blocks": false},
+      {"ecosystem": "nuget", "package": "Example.Yesterday", "version": "1.0.0", "advisory": "GHSA-dddd-dddd-dddd", "severity": "high", "blocks": false},
+      {"ecosystem": "npm", "package": "example-moderate", "version": "1.0.0", "advisory": "GHSA-eeee-eeee-eeee", "severity": "moderate", "blocks": false},
+      {"ecosystem": "npm", "package": "example-yesterday", "version": "1.0.0", "advisory": "GHSA-ffff-ffff-ffff", "severity": "critical", "blocks": false}
+    ]
+  }
+}

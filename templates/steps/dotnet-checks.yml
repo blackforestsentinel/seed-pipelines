@@ -4,7 +4,8 @@
 #   - RS0030 (verbotene APIs) und die Regeln aus Bfs.Seed (SEEDAUTH, SEEDSUPPRESS, SEEDOPENAPI) nur
 #     mit Begründung abgeschaltet, im ganzen Repo; Analyzer pauschal aus gibt eine Warnung;
 #   - NuGet-Pakete: Vorabversionen direkter Referenzen und Lücken High/Critical sind Fehler, außer sie
-#     stehen mit Begründung in project.yaml (build.prereleasePackages, build.ignoreAdvisories);
+#     stehen mit Begründung in project.yaml (build.prereleasePackages, build.ignoreAdvisories),
+#     längstens bis expires; ohne expires, kurz vor dem Ablauf und danach gibt es eine Warnung;
 #     Lücken Low/Moderate und veraltete direkte Referenzen sind Warnungen. Dieselben Listen gelten für
 #     npm (steps/npm-checks.yml); ob ein Eintrag nichts mehr trifft, entscheidet mit stateFile erst
 #     jener Schritt, für beide;
@@ -25,6 +26,10 @@ parameters:
   # Datei für das Ergebnis der Paketprüfung, die steps/npm-checks.yml mit demselben Wert liest; leer:
   # Die Prüfung urteilt selbst, ob Einträge in project.yaml nichts mehr treffen.
   - name: stateFile
+    type: string
+    default: ''
+  # Datei für das Ergebnis der Paketprüfung im Seed-Bericht (nugetPart in steps/seed-report.yml); leer: keine.
+  - name: reportFile
     type: string
     default: ''
 
@@ -58,6 +63,9 @@ steps:
       if [ -n "$SEED_STATE_FILE" ]; then
         set -- --state-file "$SEED_STATE_FILE"
       fi
+      if [ -n "$SEED_REPORT_FILE" ]; then
+        set -- "$@" --report-file "$SEED_REPORT_FILE"
+      fi
       "$python" "$(Pipeline.Workspace)/seed/scripts/dotnet/checks.py" packages \
         --solution "$SEED_SOLUTION" --project-yaml "$SEED_PROJECT_YAML" "$@"
     displayName: NuGet-Pakete prüfen
@@ -65,3 +73,4 @@ steps:
       SEED_SOLUTION: ${{ parameters.solution }}
       SEED_PROJECT_YAML: ${{ parameters.projectYaml }}
       SEED_STATE_FILE: ${{ parameters.stateFile }}
+      SEED_REPORT_FILE: ${{ parameters.reportFile }}
