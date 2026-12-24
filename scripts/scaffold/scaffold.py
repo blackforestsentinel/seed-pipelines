@@ -91,6 +91,13 @@ ENVIRONMENT_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,19}")
 REPOSITORY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Projektnamen in Azure DevOps: ohne \ / : * ? " < > ; # $ { } , + = [ ] | und Steuerzeichen
 PROJECT_PATTERN = re.compile(r"[^\\/:*?\"<>;#${},+=\[\]|\x00-\x1f]{1,64}")
+# Neue Projekte (createProject): nur Zeichen, die überall gleich ankommen (URLs, Shell, YAML), einzelne
+# Leerzeichen, kein Leerzeichen oder Punkt am Rand, kein Unterstrich am Anfang.
+_WORD = "[A-Za-z0-9äöüÄÖÜß._-]+"
+NEW_PROJECT_PATTERN = re.compile(rf"(?=.{{1,64}}\Z)(?![._]){_WORD}(?: {_WORD})*(?<!\.)")
+NEW_PROJECT_RULE = ("adoProject: Name eines neuen Azure-DevOps-Projekts mit höchstens 64 Zeichen: Buchstaben (auch Umlaute und ß), "
+                    "Ziffern, Punkt, Unterstrich, Bindestrich und einzelne Leerzeichen; kein Leerzeichen oder Punkt am Rand, "
+                    "kein Unterstrich am Anfang.")
 TEMPLATE_REF_PATTERN = re.compile(r"v\d+\.\d+\.\d+")
 # createProject: Kennung, mit der das Scaffold sein eigenes Projekt nach einem Abbruch wiedererkennt.
 CREATION_TOKEN = re.compile(r"[0-9a-f]{32}")
@@ -356,7 +363,10 @@ def input_problems(options: CheckOptions) -> list[str]:
     problems += environments or target_problems(options.environments, options.targets)
     if options.mode not in MODES:
         problems.append(f"mode: einer von {', '.join(MODES)}.")
-    if not PROJECT_PATTERN.fullmatch(options.ado_project) or options.ado_project.startswith(("_", ".")):
+    if options.mode == "createProject":
+        if not NEW_PROJECT_PATTERN.fullmatch(options.ado_project):
+            problems.append(NEW_PROJECT_RULE)
+    elif not PROJECT_PATTERN.fullmatch(options.ado_project) or options.ado_project.startswith(("_", ".")):
         problems.append("adoProject: Name eines Azure-DevOps-Projekts.")
     if options.mode != "createProject" and not REPOSITORY_PATTERN.fullmatch(options.repository):
         problems.append("repository: Name des Repos im Zielprojekt (Buchstaben, Ziffern, Punkt, Bindestrich, Unterstrich).")
@@ -728,8 +738,8 @@ def repository_web_url(ado: AzureDevOps, project_name: str) -> str:
 def run_create_project(ado: AzureDevOps, options: CreateProjectOptions,
                        sleep: Callable[[float], None] = time.sleep) -> int:
     check_auth(options.auth)
-    if not PROJECT_PATTERN.fullmatch(options.project) or options.project.startswith(("_", ".")):
-        fail("adoProject: Name eines Azure-DevOps-Projekts.")
+    if not NEW_PROJECT_PATTERN.fullmatch(options.project):
+        fail(NEW_PROJECT_RULE)
     problems = name_problems(options.name)
     if problems:
         fail(*problems)
@@ -1492,10 +1502,17 @@ def run_reserve(options: ReserveOptions, runner: Runner = az_runner) -> int:
     created = options.created and options.mode == "createProject"
     set_variable("seedProjectCreated", "true" if created else "false")
 
-    def finish(outcome: int = 0) -> int:
+    set_variable("seedCreatedByScaffold", "")
+
+    def finish(owner: dict) -> int:
+        """owner: der Eintrag, wie er jetzt in der Registry steht."""
         if options.mode == "createProject" and not options.dry_run:
             set_variable("seedCreation", "done")
-        return outcome
+            # Für projectCreated im Ergebnis: die Projekt-ID, wenn das Scaffold es angelegt hat. Alles andere
+            # als true oder ein fehlender Vermerk bleibt unklar (leer).
+            by_scaffold = owner.get("createdByScaffold", False)
+            set_variable("seedCreatedByScaffold", options.project_id if by_scaffold is True else "false" if by_scaffold is False else "")
+        return 0
 
     def accept_existing(entry: str) -> int:
         owner = registry_owner(entry)
@@ -1509,7 +1526,7 @@ def run_reserve(options: ReserveOptions, runner: Runner = az_runner) -> int:
         # Freischaltung nimmt er auch selbst zurück, hand-over fasst das Projekt nicht noch einmal an.
         if owner.get("createdByScaffold") is True and not owner.get("handedOver"):
             set_variable("seedProjectCreated", "true")
-        return finish()
+        return finish(owner)
 
     if created and not options.dry_run:
         # create-project hat das Projekt angelegt oder als das eigene erkannt: aus der Vormerkung den Eintrag machen.
@@ -1522,7 +1539,7 @@ def run_reserve(options: ReserveOptions, runner: Runner = az_runner) -> int:
                          buildId=options.build_id, createdByScaffold=True)
             if storage.replace_version(blob, json.dumps(entry, indent=2), etag):
                 log(f"Name {options.name} für {options.project_name} eingetragen ({blob}).")
-                return finish()
+                return finish(entry)
             # Ein zweiter Lauf derselben Person war schneller; gilt nur, wenn er dasselbe Projekt eingetragen hat.
 
     existing = storage.read(blob)
@@ -1535,7 +1552,7 @@ def run_reserve(options: ReserveOptions, runner: Runner = az_runner) -> int:
     if options.dry_run:
         log(f"Name {options.name} ist frei (dryRun: nicht eingetragen).")
         return 0
-    entry = json.dumps({
+    entry = {
         "name": options.name,
         "adoProject": options.project_name,
         "projectId": options.project_id,
@@ -1545,11 +1562,11 @@ def run_reserve(options: ReserveOptions, runner: Runner = az_runner) -> int:
         "buildId": options.build_id,
         "created": utc_now(),
         **({"createdByScaffold": True} if created else {}),
-    }, indent=2)
-    if not storage.create(blob, entry):
+    }
+    if not storage.create(blob, json.dumps(entry, indent=2)):
         return accept_existing(storage.read(blob) or "")
     log(f"Name {options.name} für {options.project_name} eingetragen ({blob}).")
-    return finish()
+    return finish(entry)
 
 
 # --- identity ----------------------------------------------------------------------------------
@@ -2430,6 +2447,16 @@ def run_result(path: str, env: "dict[str, str] | os._Environ[str]") -> int:
     # Bei new stehen sie, sobald Terraform die Pipeline angelegt hat; migrate nennt keine Pipeline.
     connected = value("SEED_PIPELINE_ID") is not None or (
         value("SEED_MODE") == "migrate" and value("SEED_DRY_RUN") != "true" and str(value("AGENT_JOBSTATUS")).startswith("Succeeded"))
+    project_id, created_by_scaffold = value("SEED_PROJECT_ID"), value("SEED_CREATED_BY_SCAFFOLD")
+    # Nur nach createProject. true heißt: Genau dieses Projekt hat das Scaffold angelegt und so eingetragen;
+    # im Zweifel null.
+    project_created = None
+    if value("SEED_MODE") == "createProject" and value("SEED_DRY_RUN") == "false" and project_id and created_by_scaffold:
+        project_created = {project_id: True, "false": False}.get(created_by_scaffold)
+    hand_over = value("SEED_HAND_OVER")
+    if hand_over == "partial" and value("AGENT_JOBSTATUS") == "Canceled":
+        # Der Schritt hat angefangen, ist aber nicht bis zum Nachsehen gekommen.
+        hand_over = "unknown"
     data = {
         "schema": 1,
         "operationId": value("SEED_OPERATION_ID"),
@@ -2442,14 +2469,15 @@ def run_result(path: str, env: "dict[str, str] | os._Environ[str]") -> int:
         "mode": value("SEED_MODE"),
         "dryRun": value("SEED_DRY_RUN") == "true",
         "name": name,
-        "project": {"id": value("SEED_PROJECT_ID"), "name": value("SEED_PROJECT_NAME") or value("SEED_ADO_PROJECT")},
+        "project": {"id": project_id, "name": value("SEED_PROJECT_NAME") or value("SEED_ADO_PROJECT")},
+        "projectCreated": project_created,
         "repository": value("SEED_REPOSITORY"),
         "environments": environments,
         "serviceConnections": [environment_connection(name or "", e) for e in environments] if connected else [],
         "pipelineId": value("SEED_PIPELINE_ID"),
         "firstRun": {"id": value("SEED_FIRST_RUN_ID"), "url": value("SEED_FIRST_RUN_URL")} if value("SEED_FIRST_RUN_ID") else None,
         "permit": value("SEED_PERMIT"),
-        "handOver": value("SEED_HAND_OVER"),
+        "handOver": hand_over,
         "creation": {"state": value("SEED_CREATION"), "retryUntil": value("SEED_CREATION_UNTIL") if value("SEED_CREATION") == "open" else None}
                     if value("SEED_CREATION") else None,
         "versions": {"seed-pipelines": value("SEED_PIPELINES_VERSION"), "seed-template": value("SEED_TEMPLATE_REF"),

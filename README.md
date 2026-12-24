@@ -21,7 +21,7 @@ resources:
     - repository: seed
       type: github
       name: blackforestsentinel/seed-pipelines
-      ref: refs/tags/v0.26.3
+      ref: refs/tags/v0.26.4
       endpoint: github-blackforestsentinel
 
 extends:
@@ -767,7 +767,7 @@ Hat die Static Web App eigene Domains (`hosting.customDomains`, Modul `core` aus
 [`onboarding/Initialize-SeedTenant.ps1`](onboarding/Initialize-SeedTenant.ps1) richtet einmal je Subscription und Azure-DevOps-Projekt alles ein, was Seed-Projekte brauchen. Es läuft mit dem `az`-Login einer Person, die Owner der Subscription, Global Administrator (oder Privileged Role Administrator) und Projektadministrator in Azure DevOps ist. Jeder Schritt prüft zuerst und legt nur an, was fehlt; mit `-DryRun` zeigt das Skript nur an, was fehlt.
 
 ```powershell
-git clone --branch v0.26.3 https://github.com/blackforestsentinel/seed-pipelines.git
+git clone --branch v0.26.4 https://github.com/blackforestsentinel/seed-pipelines.git
 cd seed-pipelines
 ./onboarding/Initialize-SeedTenant.ps1 -SubscriptionId <id> `
   -AzureDevOpsOrganization https://dev.azure.com/<org> -AzureDevOpsProject <projekt> `
@@ -797,10 +797,10 @@ Das Verbot trifft auch jede weitere Identität, der „Create tag“ in den Zugr
 **Versionswechsel mit Required template:** Die Prüfung kennt nur die Tags, die sie nennt. Vor dem Merge eines Pull Requests, der `ref` eines Projekts auf einen neuen Tag hebt, den Tag deshalb ergänzen, sonst scheitert der erste Lauf auf `main` an der Prüfung (PR-Läufe nicht, sie nutzen die Service Connection nicht):
 
 ```powershell
-# ergänzt v0.26.3, vorhandene Tags bleiben
-./onboarding/Initialize-SeedTenant.ps1 <Parameter wie beim Onboarding> -SeedPipelinesVersion v0.26.3 -DryRun
+# ergänzt v0.26.4, vorhandene Tags bleiben
+./onboarding/Initialize-SeedTenant.ps1 <Parameter wie beim Onboarding> -SeedPipelinesVersion v0.26.4 -DryRun
 # bzw. für ein migriertes Projekt
-./onboarding/Initialize-SeedProject.ps1 <Parameter wie beim Einrichten> -RequiredTemplateRefs v0.26.2,v0.26.3 -DryRun
+./onboarding/Initialize-SeedProject.ps1 <Parameter wie beim Einrichten> -RequiredTemplateRefs v0.26.3,v0.26.4 -DryRun
 ```
 
 Ohne `-DryRun` wiederholen, dann mergen. Sind alle Projekte umgestellt, entfernt ein Lauf mit `-RequiredTemplateRefs <neuer Tag>` die alten. Von Hand geht es auch: Service Connection, „Approvals and checks“, „Required template“, Eintrag mit dem neuen Ref ergänzen.
@@ -847,7 +847,7 @@ Die Service Connections entstehen also erst, wenn Policies, Prüfungen und ein b
 
 ### Weg J: neues Azure-DevOps-Projekt mit dem Job-Token (Standard)
 
-1. `seed-scaffold` starten mit `mode: createProject`, `adoProject: <neues Projekt>` und den Angaben zum Seed-Projekt. Das Scaffold legt das Projekt an (es wird dort Projektadministrator), nimmt die startende Person als Contributor auf und endet mit einem Link auf das Repo.
+1. `seed-scaffold` starten mit `mode: createProject`, `adoProject: <neues Projekt>` und den Angaben zum Seed-Projekt. Der Name des neuen Projekts darf Buchstaben (auch Umlaute und ß), Ziffern, Punkt, Unterstrich, Bindestrich und einzelne Leerzeichen enthalten, höchstens 64 Zeichen, ohne Leerzeichen oder Punkt am Rand und ohne Unterstrich am Anfang; für vorhandene Projekte in den anderen Modi gilt das nicht. Das Scaffold legt das Projekt an (es wird dort Projektadministrator), nimmt die startende Person als Contributor auf und endet mit einem Link auf das Repo.
 2. **Ein Klick:** Im Repo des neuen Projekts auf *Initialize* klicken (mit README). Unter „Protect access to repositories in YAML pipelines“ sieht das Job-Token nur Repos, die ein Lauf referenziert, und einen Lauf, der ein leeres Repo referenziert, weist Azure DevOps schon bei der Validierung ab. Anlegen darf das Token Repos ebenfalls nicht.
 3. `seed-scaffold` erneut starten, mit `mode: new` und `adoProject: <neues Projekt>` (`repository` leer: das Repo heißt wie das Projekt). Der Lauf füllt und richtet ein, Schritte 1 bis 6 oben.
 4. **Noch ein Klick, einmal je Repo:** Der Lauf referenziert das Repo im Zielprojekt, und Azure DevOps hält ihn beim ersten Mal an („This pipeline needs permission to access a resource“). Die startende Person öffnet den Lauf, klickt *View* und *Permit*; danach läuft er weiter. Das ist die Freigabe der Ressource Repo für die Pipeline `seed-scaffold`; sie gilt dauerhaft für dieses Repo und fällt bei jedem weiteren Repo erneut an, auch bei `migrate`. Fehlt der Person das Recht dazu, erteilt sie ein Projektadmin des Zielprojekts.
@@ -963,7 +963,7 @@ Mit `scriptSource: self` kommt alles, was ein Lauf ausführt, aus dem Scaffold-R
 
 ```bash
 # beim ersten Mal aus einem Checkout von seed-pipelines daneben, im Repo seed-scaffold
-python3 ../seed-pipelines/scripts/scaffold/vendor.py update --ref v0.26.3
+python3 ../seed-pipelines/scripts/scaffold/vendor.py update --ref v0.26.4
 # danach mit der Kopie selbst
 python3 seed/scripts/scaffold/vendor.py update --ref v0.27.0
 # im Review: Branch gegen seed.lock.json und gegen den Tag auf GitHub
@@ -982,7 +982,7 @@ An der Service Connection des Scaffolds bleibt die Branch-Prüfung, erlaubt ist 
 {
   "schema": 1,
   "versions": {
-    "seed-pipelines": { "default": "v0.26.3", "allowed": ["v0.26.2"], "expiring": { "v0.26.1": "2027-03-31" } },
+    "seed-pipelines": { "default": "v0.26.4", "allowed": ["v0.26.3"], "expiring": { "v0.26.2": "2027-03-31" } },
     "seed-template": { "default": "v0.23.0" },
     "seed-terraform": { "default": "v0.22.0" }
   },
@@ -1019,7 +1019,7 @@ Die Registry hält die Abgabe fest (`handedOver`). Ein weiterer Lauf gegen das P
 #### Permit, Ergebnis und Vorgangskennung
 
 - **`permitRepository`** erteilt im Lauf mit `createProject` die Freigabe des neuen Repos für diese Pipeline (Weg J, Schritt 4). Das geht nur, wenn „Protect access to repositories in YAML pipelines“ aus ist: Sonst gilt das Job-Token nur für Repos, die der Lauf referenziert, und das neue gehört nicht dazu. Dann bleibt es beim Klick; der Lauf endet grün mit einer Warnung, und `permit` ist `manual`. Die Einstellung sollte an bleiben.
-- **`resultArtifact`** veröffentlicht `scaffold-result.json` als Artefakt `scaffold-result`, auch nach einem Fehler: Status, Modus, Projekt, Repo, Pipeline, Service Connections, erster Lauf, Versionen und der Commit der Regeldatei; keine Personen, keine Geheimnisse. Nach einem erneuten Versuch gibt es ein weiteres Artefakt `scaffold-result-<Stage-Versuch>-<Job-Versuch>`; es gilt das jüngste `generatedAt`. `scaffoldVersion` ist der Tag der Kopie, die gelaufen ist (aus `seed.lock.json`), oder `null` ohne Kopie im Scaffold-Repo oder ohne lesbaren Tag; `versions` nennt dagegen die Versionen für das neue Projekt. `permit` ist `granted`, `manual` (der Lauf mit `mode: new` wartet auf *View*, *Permit*) oder `null` (nicht versucht), `handOver` `done`, `partial`, `skipped` oder `null` (nicht versucht). `creation` sagt nach `createProject`, ob eine Wiederholung hilft: `state` `open` (dieselbe Person darf bis `retryUntil` mit denselben Angaben wiederholen), `done`, `released` (abgelehnt, nichts entstanden, Name wieder frei) oder `blocked` (die Administration ist gefragt); `null`, wenn nichts vorgemerkt ist.
+- **`resultArtifact`** veröffentlicht `scaffold-result.json` als Artefakt `scaffold-result`, auch nach einem Fehler oder Abbruch (nicht, wenn der Agent verloren geht): Status, Modus, Projekt, Repo, Pipeline, Service Connections, erster Lauf, Versionen und der Commit der Regeldatei; keine Personen, keine Geheimnisse. Nach einem erneuten Versuch gibt es ein weiteres Artefakt `scaffold-result-<Stage-Versuch>-<Job-Versuch>`; es gilt das jüngste `generatedAt`. `scaffoldVersion` ist der Tag der Kopie, die gelaufen ist (aus `seed.lock.json`), oder `null` ohne Kopie im Scaffold-Repo oder ohne lesbaren Tag; `versions` nennt dagegen die Versionen für das neue Projekt. `permit` ist `granted`, `manual` (der Lauf mit `mode: new` wartet auf *View*, *Permit*) oder `null` (nicht versucht), `handOver` `done`, `partial`, `skipped`, `unknown` (während der Abgabe abgebrochen: Ein Projektadmin sieht unter Project settings nach, welche Rechte das Scaffold noch hat) oder `null` (nichts abgegeben). `projectCreated` sagt nach `createProject`, ob das Scaffold genau das Projekt `project.id` angelegt hat: `true`, wenn es so in der Registry steht, auch nach einer Wiederholung; `false`, wenn es schon da war und in der Registry nicht als vom Scaffold angelegt steht; `null`, wenn nichts entstanden oder noch nichts eingetragen ist, im `dryRun` und in den Modi `new`, `migrate` und `enableBranchPolicy`. `creation` sagt nach `createProject`, ob eine Wiederholung hilft: `state` `open` (dieselbe Person darf bis `retryUntil` mit denselben Angaben wiederholen), `done`, `released` (abgelehnt, nichts entstanden, Name wieder frei) oder `blocked` (die Administration ist gefragt); `null`, wenn nichts vorgemerkt ist.
 - **`operationId`** ist eine ULID, mit der ein Programm den von ihm gestarteten Lauf wiederfindet. Auf das Scaffold hat sie keinen Einfluss.
 
 ### Umstieg von v0.19.0
@@ -1107,7 +1107,7 @@ resources:
     - repository: seed                    # Name fest: das Template checkt das Repo aus
       type: github
       name: blackforestsentinel/seed-pipelines
-      ref: refs/tags/v0.26.3
+      ref: refs/tags/v0.26.4
       endpoint: github-blackforestsentinel
 
 extends:
