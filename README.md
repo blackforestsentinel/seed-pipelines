@@ -62,7 +62,7 @@ extends:
 
 | Stage | Inhalt |
 | --- | --- |
-| `build` | Ein Job: Abgleich mit `project.yaml` (Projektname, `hosting.staticWebApp: none` passend zu `frontend: false`), der Hinweis auf veraltetes Seed, `terraform fmt` und `validate`, der Terraform-Sicherheitsscan, die eigenen Schritte aus `preBuildSteps`, die Prüfungen im Build (offene `TODO(onboarding)`, Formatierung, NuGet- und npm-Pakete; siehe Prüfungen im Build), `dotnet build` mit Warnungen als Fehler, `dotnet test` und `dotnet publish` der API samt OpenAPI-Dokument als Artefakt `openapi` (mit `Bfs.Seed.OpenApi`), `npm test` und `npm run build` des Frontends (nur mit Frontend), mit `extension` Build, Tests und Manifest-Prüfung der Browser-Erweiterung, danach die eigenen Schritte aus `extraBuildSteps`; im PR-Lauf zusätzlich der Secret-Scan |
+| `build` | Ein Job: Abgleich mit `project.yaml` (Projektname, `hosting.staticWebApp: none` passend zu `frontend: false`), der Hinweis auf veraltetes Seed, `terraform fmt` und `validate`, der Terraform-Sicherheitsscan, die eigenen Schritte aus `preBuildSteps`, die Prüfungen im Build (offene `TODO(onboarding)`, Formatierung, NuGet- und npm-Pakete; siehe Prüfungen im Build), auf `main` der [Seed-Bericht](#seed-bericht) als Artefakt `seed-report`, `dotnet build` mit Warnungen als Fehler, `dotnet test` und `dotnet publish` der API samt OpenAPI-Dokument als Artefakt `openapi` (mit `Bfs.Seed.OpenApi`), `npm test` und `npm run build` des Frontends (nur mit Frontend), mit `extension` Build, Tests und Manifest-Prüfung der Browser-Erweiterung, danach die eigenen Schritte aus `extraBuildSteps`; im PR-Lauf zusätzlich der Secret-Scan |
 | `plan_<env>` | `terraform plan` gegen den Remote-State `<project>/<env>.tfstate`; merkt sich, ob sich die Infrastruktur ändert. Bei Änderungen liegt der Plan neben dem State (siehe Plan neben dem State), ohne Änderungen kommen die Outputs als Artefakt `tfoutputs_<env>`. Mit `features.customConnector` prüft danach der Job `connector_check`, ob die neue OpenAPI-Definition Flows bricht (siehe Prüfung des Custom Connectors) |
 | `apply_<env>` | Nur bei Änderungen: Deployment-Job auf das Environment `<project>-<env>` (dort hängt die Freigabe), `terraform apply` des geprüften Plans, danach die Outputs als Artefakt `tfoutputs_<env>` |
 | `deploy_<env>` | Deployment-Job auf das Environment `<project>-<env>-app`, ohne Checkout (außer mit `extension.signing`) und ohne `terraform init`: Outputs aus `tfoutputs_<env>`, `config.json` aus dem Output `frontend_config`, `__API_ORIGIN__` in der CSP ersetzen, Function und Static Web App deployen, Status eigener Domains melden, Smoke-Test, mit `features.customConnector` der Custom Connector, mit `extension` das Paket der Browser-Erweiterung als Artefakt `extension_<env>`, mit `extension.signing` zusätzlich signiert und im Projekt-Storage veröffentlicht (Artefakt `extension_release_<env>`). Mit `extraDeploySteps` folgt ein zweiter Job `extra` mit den eigenen Skripten des Projekts (siehe Eigene Schritte nach dem Deploy) |
@@ -311,6 +311,7 @@ Viele Projekte entstehen mit Coding-Agents. Dann wirkt, was den Build bricht; ei
 | Direkte NuGet-Referenz oder direkte npm-Laufzeit-Abhängigkeit in einer Vorabversion (`-preview`, `-rc`, `-beta` …) | Fehler | `build.prereleasePackages` in `project.yaml` |
 | Bekannte Lücke High oder Critical, auch in transitiven Paketen (bei npm nur in Laufzeit-Abhängigkeiten) | Fehler | `build.ignoreAdvisories` in `project.yaml` |
 | Bekannte Lücke Low oder Moderate | Warnung | – |
+| Ausnahme in `project.yaml` ohne `expires`, abgelaufen oder in den nächsten 14 Tagen ablaufend | Warnung | – |
 | `package.json` mit Laufzeit-Abhängigkeiten, aber ohne `package-lock.json` | Warnung | – |
 | Veraltete direkte NuGet-Referenz, neuere Version derselben Hauptversion (außer `Bfs.Seed.*`, die meldet „Seed-Versionen prüfen“) | Warnung | – |
 | Neue Hauptversion einer direkten NuGet-Referenz | Zeile im Log | – |
@@ -349,7 +350,7 @@ Die übrigen Warnungen von NuGet sind Fehler: Sie hängen an der Konfiguration d
 
 **NuGet-Pakete** („NuGet-Pakete prüfen“), drei Abfragen mit `--format json`:
 
-- `dotnet list <solution> package`: direkte Referenzen in einer Vorabversion. Maßgeblich ist die Version, die der Restore aufgelöst hat, nicht der Text in der Projektdatei; das gilt also auch für Central Package Management (`Directory.Packages.props`, `VersionOverride`) und Versionsbereiche. Transitive Pakete und die impliziten Pakete des SDK zählen nicht.
+- `dotnet list <solution> package --include-transitive`: direkte Referenzen in einer Vorabversion, dazu die Paketliste für den [Seed-Bericht](#seed-bericht). Maßgeblich ist die Version, die der Restore aufgelöst hat, nicht der Text in der Projektdatei; das gilt also auch für Central Package Management (`Directory.Packages.props`, `VersionOverride`) und Versionsbereiche. Transitive Pakete und die impliziten Pakete des SDK zählen nicht.
 - `dotnet list <solution> package --vulnerable --include-transitive --source https://api.nuget.org/v3/index.json`: bekannte Lücken aus der GitHub Advisory Database. Immer gegen nuget.org: Ein privater Feed liefert keine Daten zu Lücken, und `dotnet` meldet dann still keine. Geladen wird nur die Liste der Lücken, kein Paket.
 - `dotnet list <solution> package --outdated`: neuere Versionen direkter Referenzen in den Quellen aus `nuget.config`, also mit der Anmeldung aus `preBuildSteps`. Eine Warnung gibt es nur, wenn es in der genutzten Hauptversion etwas Neueres gibt („Veraltet: … neueste Version derselben Hauptversion …“). Eine neue Hauptversion steht nur als Zeile im Log („Neue Hauptversion verfügbar: X 9.0.0 → 10.0.14“), ohne Annotation: Oft lässt sie sich nicht nehmen, etwa weil ein anderes Paket nur die alte Hauptversion unterstützt, und eine Warnung in jedem Lauf, die niemand beheben kann, lehrt nur, Warnungen zu übersehen. Gibt es beides, kommen Warnung und Logzeile. Hat ein Paket eine neue Hauptversion, fragt eine zweite Abfrage mit `--outdated --highest-minor` die neueste Version derselben Hauptversion ab; sonst bleibt es bei einer. `Bfs.Seed.*` lässt die Prüfung aus, sobald `dotnet` eine aufgelöste Version liefert: Zurückliegende Seed-Pakete meldet schon der Schritt „Seed-Versionen prüfen“, sonst käme die Warnung doppelt.
 
@@ -373,14 +374,18 @@ build:
   prereleasePackages:
     - name: Some.Package
       reason: Nur die Vorabversion unterstützt X; die stabile Version ist angekündigt.
+      expires: 2027-03-15
   # Bekannte Lücken bewusst hinnehmen, NuGet und npm (GHSA-Kennung aus der Meldung oder die URL
   # der Advisory)
   ignoreAdvisories:
     - id: GHSA-xxxx-xxxx-xxxx
       reason: Betrifft nur Y, das die API nicht nutzt.
+      expires: 2027-03-15
 ```
 
 - Ein Eintrag ohne `reason` ist ein Fehler, ebenso einer mit weniger als 10 Zeichen (ohne Leerraum am Rand) und einer, dessen `reason` YAML nicht als Text liest (`no`, `2026-01-01`; dann in Anführungszeichen). Dieselbe Grenze gilt für die Begründungen der Analyzer aus Bfs.Seed und des Terraform-Scans.
+- **Ablaufdatum** (`expires`, `JJJJ-MM-TT`, ab v0.25.0): Die Ausnahme gilt bis einschließlich dieses Tages (UTC). Danach zählt der Fund wieder wie ohne Ausnahme: Eine Lücke High oder Critical und eine Vorabversion brechen den Build ab, und die Meldung nennt das Ablaufdatum. In den 14 Tagen davor warnt jeder Lauf. Trifft die abgelaufene Ausnahme nichts mehr, bleibt es bei einer Warnung. Verlängern heißt: neuer Grund und neues Datum per Pull Request.
+- Ohne `expires` gilt ein Eintrag weiter wie bisher, mit einer Warnung je Lauf. Bestehende Projekte brechen durch das Update also nicht. Ein unlesbares Datum (`31.12.2027`, `2027-02-30`, mit Uhrzeit) ist ein Fehler. Templates vor v0.25.0 ignorieren den Schlüssel.
 - Trifft ein Eintrag weder bei NuGet noch bei npm etwas, warnt „npm-Pakete prüfen“; der Eintrag gehört dann entfernt. So veralten Ausnahmen nicht unbemerkt. Das Ergebnis der NuGet-Prüfung liest der Schritt aus `$(Agent.TempDirectory)/seed-package-checks.json` (Parameter `stateFile` beider Schritt-Templates). Lief eine der Prüfungen nicht vollständig (Netz, kein npm), bleibt es bei einem Hinweis im Log.
 - Eine Ausnahme, die greift, steht mit ihrem Grund im Log.
 - Eine Lücke in einem transitiven Paket behebt meist eine direkte Referenz auf eine Version ohne die Lücke; bei npm geht auch `overrides` in `package.json`. `npm audit fix` im Ordner des Projekts hebt, was ohne neue Hauptversion geht.
@@ -421,6 +426,39 @@ python3 ../seed-pipelines/scripts/dotnet/checks.py npm --project-yaml project.ya
 
 Nur die Lücken eines npm-Projekts zeigt auch `npm audit --omit=dev --package-lock-only` in dessen Ordner.
 
+### Seed-Bericht
+
+Lücken fallen sonst erst beim nächsten Build auf, obwohl sich die Pakete seit dem letzten nicht geändert haben, nur die Liste der Advisories. Jeder Lauf auf `main` legt deshalb ab v0.25.0 `seed-report.json` als Artefakt `seed-report` ab ([`templates/steps/seed-report.yml`](templates/steps/seed-report.yml)): Paketliste, Funde, Ausnahmen und Seed-Versionen dieses Commits. Ein anderes Programm kann damit später ohne Build und ohne Zugriff auf den Code prüfen, ob eine neue Lücke das Projekt trifft. PR-Läufe, `validationOnly` und andere Branches legen keinen ab.
+
+Der Schritt läuft nach den Paketprüfungen und vor `dotnet build`, auch wenn eine Prüfung den Build aufhält. Er ändert das Ergebnis des Laufs nicht: Scheitert der Bericht, entfällt das Artefakt. Nur wenn der Artefaktdienst selbst ausfällt, endet der Lauf „mit Problemen“ statt grün, läuft aber weiter. Er stellt keine zusätzliche Anfrage ans Netz.
+
+Ein Artefaktname lässt sich je Lauf nur einmal vergeben. Ein erneuter Versuch des Build-Jobs heißt deshalb `seed-report-<Stage-Versuch>-<Job-Versuch>`; gibt es mehrere, gilt der mit dem jüngsten `generatedAt`.
+
+Vollständiges Beispiel: [`scripts/dotnet/fixtures/seed-report.json`](scripts/dotnet/fixtures/seed-report.json), ein Test hält es aktuell.
+
+| Feld | Inhalt |
+| --- | --- |
+| `schema` | `1`. Neue Felder können dazukommen, ohne dass sich die Zahl ändert; unbekannte Felder ignorieren |
+| `project`, `owner` | aus `project.yaml`, leer, wenn nicht lesbar |
+| `commit`, `runId`, `generatedAt` | Commit, Build-ID (Zahl oder `null`), Zeitpunkt in UTC (`2027-03-15T08:30:00Z`) |
+| `rules` | Regeln dieses Builds: `version`, `block` (Schweren, die ohne gültige Ausnahme aufhalten), `expired` (`block`: Eine abgelaufene Ausnahme gilt nicht mehr; `warn`: Sie gilt weiter) |
+| `versions` | `pipelines` (Tag oder ganze Ref, oder `null`), `modules` (alle `?ref=` der Module aus seed-terraform im Repo), `nuget` (direkte `Bfs.Seed.*`, oder `null`), `web` (`seed-web-*` unter den direkten Laufzeit-Abhängigkeiten); bei mehreren Versionen eines Pakets die niedrigste |
+| `packages.nuget`, `packages.npm` | Zeilen `[Name, Version, "direct" oder "transitive", [Projekte]]`, bei npm nur Laufzeit-Pakete wie bei `npm audit --omit=dev`, mit dem echten Namen statt eines Alias und dem Ordner als Projekt (`.` für den Wurzelordner). Ein Paket kann als `direct` und als `transitive` vorkommen. **`null` heißt unbekannt, nicht „keine Pakete“**: Der Bericht belegt dann nichts |
+| `exceptions` | gültig geschriebene Einträge aus `project.yaml`, auch abgelaufene: `kind` (`advisory` oder `prerelease`), `id`, `reason`, `expires` (`JJJJ-MM-TT`, letzter gültiger Tag in UTC, oder `null`) |
+| `build.nuget`, `build.npm` | Lückenprüfung im Build: `ok`, `findings` (mindestens ein Fund, auch hingenommen oder nur Low), `failed` (nicht oder nicht vollständig geprüft), bei npm auch `none` (keine Lock-Datei im Repo) |
+| `build.findings` | je Paket, Version und Advisory: `ecosystem` (`nuget` oder `npm`), `package`, `version`, `advisory`, `severity` (klein geschrieben, leer wenn unbekannt), `blocks` (hat den Build aufgehalten). Bei `failed` können Funde fehlen. Vorabversionen stehen hier nicht |
+
+Bricht der Build vor der npm-Prüfung ab, etwa an einer Lücke in einem NuGet-Paket, steht dort `failed`, die Paketliste kommt trotzdem aus den Lock-Dateien. Der Bericht enthält auch Namen privater Pakete; wer ihn auswertet, sollte sie nicht an öffentliche Dienste senden.
+
+Damit ein auswertendes Programm genauso urteilt wie der Build, gibt es gemeinsame Testfälle unter [`scripts/dotnet/fixtures/verdict`](scripts/dotnet/fixtures/verdict): Pakete, Advisories mit Bereich (`range`) und betroffenen Versionen (`affects`), Ausnahmen, Stichtag und das erwartete Urteil. [`tests/advisories`](tests/advisories) vergleicht in der CI an einem Projekt mit alten Paketen, ob der direkte Abgleich mit nuget.org und registry.npmjs.org dieselben Funde ergibt wie `dotnet list` und `npm audit`. Wer `RULES` in `checks.py` ändert, erhöht `rules.version` und passt die Testfälle an.
+
+```bash
+# Lokal: beide Prüfungen mit --report-file, dann zusammenführen
+python3 ../seed-pipelines/scripts/dotnet/checks.py packages --solution api/Api.slnx --report-file /tmp/seed-report-nuget.json
+python3 ../seed-pipelines/scripts/dotnet/checks.py npm --report-file /tmp/seed-report-npm.json
+python3 ../seed-pipelines/scripts/dotnet/checks.py report --nuget-part /tmp/seed-report-nuget.json --npm-part /tmp/seed-report-npm.json --output /tmp/seed-report.json
+```
+
 ### Vorschau ohne Lauf
 
 Ob ein Projekt-YAML mit dem Template zusammenpasst, zeigt die Vorschau-API von Azure DevOps (`previewRun`): Sie löst Templates und Ausdrücke auf und gibt das fertige YAML zurück, ohne einen Lauf zu starten, ohne Freigaben und ohne Service Connection. [`tests/preview/Invoke-SeedPipelinePreview.ps1`](tests/preview/Invoke-SeedPipelinePreview.ps1) schickt eine YAML-Datei als `yamlOverride` an eine beliebige vorhandene Pipeline des Azure-DevOps-Projekts, legt das Ergebnis als `<datei>.final.yml` ab und prüft optional die Reihenfolge von Schritten im Build-Job:
@@ -435,10 +473,11 @@ $common = @{
   }
 }
 # Normaler Lauf: Anmeldung am Feed vor dem Restore, eigene Schritte nach dem Frontend-Build und
-# vor dem Artefakt web
+# vor dem Artefakt web. Den Seed-Bericht gibt es nur, wenn die Vorschau für main läuft.
 ./tests/preview/Invoke-SeedPipelinePreview.ps1 @common -YamlPath tests/preview/extra-build-steps.yml `
   -ExpectBuildSteps 'seed-pipelines auschecken (Skripte der Prüfungen)', 'Projekt auschecken', `
     '.NET SDK laut global.json', 'Anmeldung am Feed (Beispiel)', 'dotnet restore', `
+    'npm-Pakete prüfen', 'Seed-Bericht', 'Artefakt seed-report', 'dotnet build', `
     'npm run build', 'Lint (Beispiel)', 'Datei ins Frontend (Beispiel)', 'Artefakt web' `
   -AbsentBuildSteps 'npm ci (Erweiterung)', 'Manifest der Erweiterung prüfen', 'Artefakt extension'
 # Mit Browser-Erweiterung: ihr Build nach dem Frontend und vor den eigenen Schritten
@@ -453,7 +492,7 @@ $common = @{
     'Terraform-Sicherheitsscan (Trivy 0.77.0)', 'Anmeldung am Feed (Beispiel)', 'dotnet restore', `
     'Offene TODOs in project.yaml', 'Abgeschaltete Regeln prüfen', 'Formatierung prüfen', 'NuGet-Pakete prüfen', `
     'Node 24.x', 'npm-Pakete prüfen', 'dotnet build', 'dotnet test', 'npm ci', 'npm run build', 'Lint (Beispiel)' `
-  -AbsentBuildSteps 'Artefakt web', 'Artefakt api' -ExpectText 'warnaserror -warnNotAsError:NU1603', `
+  -AbsentBuildSteps 'Seed-Bericht', 'Artefakt seed-report', 'Artefakt web', 'Artefakt api' -ExpectText 'warnaserror -warnNotAsError:NU1603', `
     'seed-package-checks.json'
 # Ohne Frontend und Erweiterung: npm-Prüfung mit dem npm des Agents, kein Node, kein npm ci
 ./tests/preview/Invoke-SeedPipelinePreview.ps1 @common -YamlPath tests/preview/api-only.yml `
