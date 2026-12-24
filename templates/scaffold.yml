@@ -180,7 +180,7 @@ parameters:
     default: v0.22.0
   - name: pipelinesVersion
     type: string
-    default: v0.26.0
+    default: v0.26.1
   - name: terraformVersion
     type: string
     default: '1.17.3'
@@ -792,6 +792,9 @@ stages:
                   SEED_ATTEMPT: $(System.StageAttempt)-$(System.JobAttempt)
                   SEED_OPERATION_ID: ${{ trim(parameters.operationId) }}
                   SEED_POLICY_COMMIT: $(seedPolicyCommit)
+                  # Version der Kopie (vendor.py, immer Ordner seed); sonst scaffoldVersion null
+                  ${{ if and(eq(parameters.scriptSource, 'self'), eq(parameters.scriptPath, 'seed')) }}:
+                    SEED_LOCK_FILE: $(Pipeline.Workspace)/self/seed.lock.json
                   SEED_MODE: ${{ parameters.mode }}
                   SEED_DRY_RUN: ${{ lower(parameters.dryRun) }}
                   SEED_NAME: ${{ parameters.name }}

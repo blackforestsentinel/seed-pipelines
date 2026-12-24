@@ -2073,6 +2073,20 @@ def run_mark(storage: Storage, name: str, project_id: str, build_id: str) -> int
 
 # --- result ------------------------------------------------------------------------------------
 
+def scaffold_version(path: str | None) -> str | None:
+    """Tag der ausgeführten Kopie von seed-pipelines aus seed.lock.json (vendor.py). Nur eine Auskunft:
+    Was sich nicht lesen lässt, ergibt None und nie einen Fehler."""
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lock = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    tag = lock.get("tag") if isinstance(lock, dict) else None
+    return tag if isinstance(tag, str) and re.fullmatch(r"v\d+\.\d+\.\d+", tag) else None
+
+
 def run_result(path: str, env: "dict[str, str] | os._Environ[str]") -> int:
     """scaffold-result.json: was der Lauf angelegt hat, für Programme. Ohne Namen von Personen und ohne
     Geheimnisse. Nur eine Zusammenfassung; maßgeblich ist, was in Azure DevOps steht."""
@@ -2091,6 +2105,7 @@ def run_result(path: str, env: "dict[str, str] | os._Environ[str]") -> int:
         "buildId": value("BUILD_BUILDID"),
         "commit": value("BUILD_SOURCEVERSION"),
         "policyCommit": value("SEED_POLICY_COMMIT"),
+        "scaffoldVersion": scaffold_version(value("SEED_LOCK_FILE")),
         "generatedAt": utc_now(),
         "status": value("AGENT_JOBSTATUS"),
         "mode": value("SEED_MODE"),

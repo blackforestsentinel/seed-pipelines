@@ -87,7 +87,7 @@ class OrderTests(unittest.TestCase):
         self.assertNotIn("SeedScaffoldPat", SCAFFOLD)
 
     def test_versionen(self):
-        for name, version in (("terraformModuleVersion", "v0.22.0"), ("pipelinesVersion", "v0.26.0"), ("templateRef", "v0.23.0")):
+        for name, version in (("terraformModuleVersion", "v0.22.0"), ("pipelinesVersion", "v0.26.1"), ("templateRef", "v0.23.0")):
             with self.subTest(name=name):
                 self.assertIn(f"  - name: {name}\n    type: string\n    default: {version}\n", SCAFFOLD)
 
@@ -293,6 +293,12 @@ class HardeningTests(unittest.TestCase):
             with self.subTest(later=later):
                 self.assertLess(policy, position(later))
         self.assertLess(position("displayName: Abgegebenes Projekt erkennen"), position("displayName: Zielprojekt, Person und Repo prüfen"))
+
+    def test_lock_datei_nur_mit_kopie_im_eigenen_repo(self):
+        step = SCAFFOLD[position("displayName: Ergebnis zusammenfassen"):position("displayName: Artefakt scaffold-result")]
+        self.assertIn("${{ if and(eq(parameters.scriptSource, 'self'), eq(parameters.scriptPath, 'seed')) }}:\n"
+                      "                    SEED_LOCK_FILE: $(Pipeline.Workspace)/self/seed.lock.json\n", step)
+        self.assertEqual(SCAFFOLD.count("SEED_LOCK_FILE"), 1)
 
     def test_abgabe_zuletzt_bei_new(self):
         hand_over = position("displayName: Rechte im Zielprojekt abgeben")

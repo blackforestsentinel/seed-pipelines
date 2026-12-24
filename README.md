@@ -21,7 +21,7 @@ resources:
     - repository: seed
       type: github
       name: blackforestsentinel/seed-pipelines
-      ref: refs/tags/v0.26.0
+      ref: refs/tags/v0.26.1
       endpoint: github-blackforestsentinel
 
 extends:
@@ -767,7 +767,7 @@ Hat die Static Web App eigene Domains (`hosting.customDomains`, Modul `core` aus
 [`onboarding/Initialize-SeedTenant.ps1`](onboarding/Initialize-SeedTenant.ps1) richtet einmal je Subscription und Azure-DevOps-Projekt alles ein, was Seed-Projekte brauchen. Es läuft mit dem `az`-Login einer Person, die Owner der Subscription, Global Administrator (oder Privileged Role Administrator) und Projektadministrator in Azure DevOps ist. Jeder Schritt prüft zuerst und legt nur an, was fehlt; mit `-DryRun` zeigt das Skript nur an, was fehlt.
 
 ```powershell
-git clone --branch v0.26.0 https://github.com/blackforestsentinel/seed-pipelines.git
+git clone --branch v0.26.1 https://github.com/blackforestsentinel/seed-pipelines.git
 cd seed-pipelines
 ./onboarding/Initialize-SeedTenant.ps1 -SubscriptionId <id> `
   -AzureDevOpsOrganization https://dev.azure.com/<org> -AzureDevOpsProject <projekt> `
@@ -797,10 +797,10 @@ Das Verbot trifft auch jede weitere Identität, der „Create tag“ in den Zugr
 **Versionswechsel mit Required template:** Die Prüfung kennt nur die Tags, die sie nennt. Vor dem Merge eines Pull Requests, der `ref` eines Projekts auf einen neuen Tag hebt, den Tag deshalb ergänzen, sonst scheitert der erste Lauf auf `main` an der Prüfung (PR-Läufe nicht, sie nutzen die Service Connection nicht):
 
 ```powershell
-# ergänzt v0.26.0, vorhandene Tags bleiben
-./onboarding/Initialize-SeedTenant.ps1 <Parameter wie beim Onboarding> -SeedPipelinesVersion v0.26.0 -DryRun
+# ergänzt v0.26.1, vorhandene Tags bleiben
+./onboarding/Initialize-SeedTenant.ps1 <Parameter wie beim Onboarding> -SeedPipelinesVersion v0.26.1 -DryRun
 # bzw. für ein migriertes Projekt
-./onboarding/Initialize-SeedProject.ps1 <Parameter wie beim Einrichten> -RequiredTemplateRefs v0.25.0,v0.26.0 -DryRun
+./onboarding/Initialize-SeedProject.ps1 <Parameter wie beim Einrichten> -RequiredTemplateRefs v0.26.0,v0.26.1 -DryRun
 ```
 
 Ohne `-DryRun` wiederholen, dann mergen. Sind alle Projekte umgestellt, entfernt ein Lauf mit `-RequiredTemplateRefs <neuer Tag>` die alten. Von Hand geht es auch: Service Connection, „Approvals and checks“, „Required template“, Eintrag mit dem neuen Ref ergänzen.
@@ -945,7 +945,7 @@ Mit `scriptSource: self` kommt alles, was ein Lauf ausführt, aus dem Scaffold-R
 
 ```bash
 # beim ersten Mal aus einem Checkout von seed-pipelines daneben, im Repo seed-scaffold
-python3 ../seed-pipelines/scripts/scaffold/vendor.py update --ref v0.26.0
+python3 ../seed-pipelines/scripts/scaffold/vendor.py update --ref v0.26.1
 # danach mit der Kopie selbst
 python3 seed/scripts/scaffold/vendor.py update --ref v0.27.0
 # im Review: Branch gegen seed.lock.json und gegen den Tag auf GitHub
@@ -964,7 +964,7 @@ An der Service Connection des Scaffolds bleibt die Branch-Prüfung, erlaubt ist 
 {
   "schema": 1,
   "versions": {
-    "seed-pipelines": { "default": "v0.26.0", "allowed": ["v0.25.0"], "expiring": { "v0.24.0": "2027-03-31" } },
+    "seed-pipelines": { "default": "v0.26.1", "allowed": ["v0.26.0"], "expiring": { "v0.25.0": "2027-03-31" } },
     "seed-template": { "default": "v0.23.0" },
     "seed-terraform": { "default": "v0.22.0" }
   },
@@ -1001,7 +1001,7 @@ Die Registry hält die Abgabe fest (`handedOver`). Ein weiterer Lauf gegen das P
 #### Permit, Ergebnis und Vorgangskennung
 
 - **`permitRepository`** erteilt im Lauf mit `createProject` die Freigabe des neuen Repos für diese Pipeline (Weg J, Schritt 4). Das geht nur, wenn „Protect access to repositories in YAML pipelines“ aus ist: Sonst gilt das Job-Token nur für Repos, die der Lauf referenziert, und das neue gehört nicht dazu. Dann bleibt es beim Klick; der Lauf endet grün mit einer Warnung, und `permit` ist `manual`. Die Einstellung sollte an bleiben.
-- **`resultArtifact`** veröffentlicht `scaffold-result.json` als Artefakt `scaffold-result`, auch nach einem Fehler: Status, Modus, Projekt, Repo, Pipeline, Service Connections, erster Lauf, Versionen und der Commit der Regeldatei; keine Personen, keine Geheimnisse. Nach einem erneuten Versuch gibt es ein weiteres Artefakt `scaffold-result-<Stage-Versuch>-<Job-Versuch>`; es gilt das jüngste `generatedAt`. `permit` ist `granted`, `manual` (der Lauf mit `mode: new` wartet auf *View*, *Permit*) oder `null` (nicht versucht), `handOver` `done`, `partial`, `skipped` oder `null` (nicht versucht).
+- **`resultArtifact`** veröffentlicht `scaffold-result.json` als Artefakt `scaffold-result`, auch nach einem Fehler: Status, Modus, Projekt, Repo, Pipeline, Service Connections, erster Lauf, Versionen und der Commit der Regeldatei; keine Personen, keine Geheimnisse. Nach einem erneuten Versuch gibt es ein weiteres Artefakt `scaffold-result-<Stage-Versuch>-<Job-Versuch>`; es gilt das jüngste `generatedAt`. `scaffoldVersion` ist der Tag der Kopie, die gelaufen ist (aus `seed.lock.json`), oder `null` ohne Kopie im Scaffold-Repo oder ohne lesbaren Tag; `versions` nennt dagegen die Versionen für das neue Projekt. `permit` ist `granted`, `manual` (der Lauf mit `mode: new` wartet auf *View*, *Permit*) oder `null` (nicht versucht), `handOver` `done`, `partial`, `skipped` oder `null` (nicht versucht).
 - **`operationId`** ist eine ULID, mit der ein Programm den von ihm gestarteten Lauf wiederfindet. Auf das Scaffold hat sie keinen Einfluss.
 
 ### Umstieg von v0.19.0
@@ -1089,7 +1089,7 @@ resources:
     - repository: seed                    # Name fest: das Template checkt das Repo aus
       type: github
       name: blackforestsentinel/seed-pipelines
-      ref: refs/tags/v0.26.0
+      ref: refs/tags/v0.26.1
       endpoint: github-blackforestsentinel
 
 extends:
