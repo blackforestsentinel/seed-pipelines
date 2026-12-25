@@ -19,7 +19,7 @@
             Seed-Versionen zu seed-report.json zusammen (README, Seed-Bericht); endet immer mit 0
   format    dotnet format whitespace --verify-no-changes auf der Solution
   suppressions
-            RS0030 (verbotene APIs) und die Regeln aus Bfs.Seed (SEEDAUTH…, SEEDSUPPRESS…,
+            RS0030 (verbotene APIs) und die Regeln aus Bfs.Seed (SEEDAUTH…, SEEDCOST…, SEEDSUPPRESS…,
             SEEDOPENAPI…) nur mit Begründung abgeschaltet, in .editorconfig, .globalconfig,
             Projektdateien, .props, .targets und .rsp (ohne bin, obj, node_modules). Begründung ist ein
             Kommentar in der Zeile davor mit mindestens 10 Zeichen; ohne ist es ein Fehler. Analyzer
@@ -1323,10 +1323,10 @@ def check_npm(root: Path, project_yaml: str, npm: str | None, runner: Runner, lo
 
 # --- Abgeschaltete Regeln ----------------------------------------------------------------------
 # Regeln, die ein Projekt nicht still abschalten soll: verbotene APIs (RS0030, BannedApiAnalyzers) und
-# die Regeln aus Bfs.Seed. SEEDAUTH… und SEEDSUPPRESS… lassen sich ohnehin nicht konfigurieren; eine
+# die Regeln aus Bfs.Seed. SEEDAUTH…, SEEDCOST… und SEEDSUPPRESS… lassen sich ohnehin nicht konfigurieren; eine
 # Zeile, die es versucht, gehört trotzdem begründet oder entfernt.
 # Nur Codes mit Nummer: MSBuild-Eigenschaften wie SeedOpenApiEnabled oder SeedOpenApiReadme sind keine.
-PROTECTED = re.compile(r"\b(RS0030|SEED(?:AUTH|SUPPRESS|OPENAPI)[0-9]+)\b", re.IGNORECASE)
+PROTECTED = re.compile(r"\b(RS0030|SEED(?:AUTH|COST|SUPPRESS|OPENAPI)[0-9]+)\b", re.IGNORECASE)
 # Schwere, mit der eine Regel nicht mehr als Warnung und damit nicht mehr als Fehler im Build ankommt.
 WEAK_SEVERITIES = ("none", "silent", "hidden", "suggestion", "info")
 SKIP_DIRECTORIES = ("bin", "obj", "node_modules", ".git")
@@ -1495,7 +1495,7 @@ def check_suppressions(root: Path, log: Log) -> None:
             log.warning(f"{where}: {item.what} schaltet Analyzer pauschal ab, auch RS0030 und die Regeln aus "
                         f"Bfs.Seed.{because}", item.path, item.line)
     if not any(item.kind in ("rule", "unclear", "bulk") for item in found):
-        log.info("Keine Abschaltung von RS0030, SEEDAUTH…, SEEDSUPPRESS… oder SEEDOPENAPI… gefunden.")
+        log.info("Keine Abschaltung von RS0030, SEEDAUTH…, SEEDCOST…, SEEDSUPPRESS… oder SEEDOPENAPI… gefunden.")
 
 
 # --- Seed-Bericht ------------------------------------------------------------------------------

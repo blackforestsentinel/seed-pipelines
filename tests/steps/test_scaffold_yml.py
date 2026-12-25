@@ -107,7 +107,7 @@ class OrderTests(unittest.TestCase):
         self.assertNotIn("SeedScaffoldPat", SCAFFOLD)
 
     def test_versionen(self):
-        for name, version in (("terraformModuleVersion", "v0.22.0"), ("pipelinesVersion", "v0.26.4"), ("templateRef", "v0.23.0")):
+        for name, version in (("terraformModuleVersion", "v0.23.0"), ("pipelinesVersion", "v0.27.0"), ("templateRef", "v0.24.0")):
             with self.subTest(name=name):
                 self.assertIn(f"  - name: {name}\n    type: string\n    default: {version}\n", SCAFFOLD)
 

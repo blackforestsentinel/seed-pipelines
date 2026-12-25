@@ -1,7 +1,7 @@
 # Prüfungen der API im Build-Job, nach dotnet restore und vor dotnet build, auch im PR-Lauf und mit
 # validationOnly (README, Prüfungen im Build):
 #   - eine Warnung je TODO(onboarding) in project.yaml;
-#   - RS0030 (verbotene APIs) und die Regeln aus Bfs.Seed (SEEDAUTH, SEEDSUPPRESS, SEEDOPENAPI) nur
+#   - RS0030 (verbotene APIs) und die Regeln aus Bfs.Seed (SEEDAUTH, SEEDCOST, SEEDSUPPRESS, SEEDOPENAPI) nur
 #     mit Begründung abgeschaltet, im ganzen Repo; Analyzer pauschal aus gibt eine Warnung;
 #   - NuGet-Pakete: Vorabversionen direkter Referenzen und Lücken High/Critical sind Fehler, außer sie
 #     stehen mit Begründung in project.yaml (build.prereleasePackages, build.ignoreAdvisories),

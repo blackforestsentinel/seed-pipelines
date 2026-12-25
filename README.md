@@ -21,7 +21,7 @@ resources:
     - repository: seed
       type: github
       name: blackforestsentinel/seed-pipelines
-      ref: refs/tags/v0.26.4
+      ref: refs/tags/v0.27.0
       endpoint: github-blackforestsentinel
 
 extends:
@@ -318,7 +318,7 @@ Viele Projekte entstehen mit Coding-Agents. Dann wirkt, was den Build bricht; ei
 | `package.json` mit Laufzeit-Abhängigkeiten, aber ohne `package-lock.json` | Warnung | – |
 | Veraltete direkte NuGet-Referenz, neuere Version derselben Hauptversion (außer `Bfs.Seed.*`, die meldet „Seed-Versionen prüfen“) | Warnung | – |
 | Neue Hauptversion einer direkten NuGet-Referenz | Zeile im Log | – |
-| `RS0030` (verbotene APIs) oder eine Regel aus Bfs.Seed (`SEEDAUTH…`, `SEEDSUPPRESS…`, `SEEDOPENAPI…`) abgeschaltet | Fehler | Kommentar mit dem Grund in der Zeile davor |
+| `RS0030` (verbotene APIs) oder eine Regel aus Bfs.Seed (`SEEDAUTH…`, `SEEDCOST…`, `SEEDSUPPRESS…`, `SEEDOPENAPI…`) abgeschaltet | Fehler | Kommentar mit dem Grund in der Zeile davor |
 | Analyzer pauschal abgeschaltet (`RunAnalyzers`, `dotnet_analyzer_diagnostic.severity` …) | Warnung | – |
 | Formatierung laut `.editorconfig` (`dotnet format whitespace`) | Fehler | `.editorconfig` |
 | `TODO(onboarding)` in `project.yaml` | Warnung je Zeile | – |
@@ -395,7 +395,7 @@ build:
 
 **Grenzen der npm-Prüfung:** Lücken in `devDependencies` (Vite, Vitest, jsdom …) meldet sie nicht; sie laufen nur im Build und auf Entwicklerrechnern, nicht in der ausgelieferten App. Ohne `--omit=dev` wären sie die meisten Meldungen. Sie prüft nur, was in Lock-Dateien steht, und nur Pakete mit Einträgen in der GitHub Advisory Database; ein Paket mit Schadcode, für das es noch keine Advisory gibt, erkennt sie nicht. Veraltete npm-Pakete meldet sie nicht, außer `@blackforestsentinel/seed-web-*` über „Seed-Versionen prüfen“.
 
-**Abgeschaltete Regeln** („Abgeschaltete Regeln prüfen“): `RS0030` (verbotene APIs, `BannedApiAnalyzers`) und die Regeln aus Bfs.Seed (`SEEDAUTH…`, `SEEDSUPPRESS…`, `SEEDOPENAPI…`) darf ein Projekt nur mit Begründung abschalten. Der Schritt durchsucht alle `.editorconfig`, `.globalconfig`, Projektdateien, `.props`, `.targets` und `.rsp` im Repo, ohne `bin`, `obj` und `node_modules`, nach:
+**Abgeschaltete Regeln** („Abgeschaltete Regeln prüfen“): `RS0030` (verbotene APIs, `BannedApiAnalyzers`) und die Regeln aus Bfs.Seed (`SEEDAUTH…`, `SEEDCOST…`, `SEEDSUPPRESS…`, `SEEDOPENAPI…`) darf ein Projekt nur mit Begründung abschalten. Der Schritt durchsucht alle `.editorconfig`, `.globalconfig`, Projektdateien, `.props`, `.targets` und `.rsp` im Repo, ohne `bin`, `obj` und `node_modules`, nach:
 
 - `dotnet_diagnostic.<Regel>.severity` mit `none`, `silent` oder `suggestion`;
 - der Regel in `NoWarn`, `WarningsNotAsErrors`, `MSBuildWarningsAsMessages` oder `MSBuildWarningsNotAsErrors`, auch über mehrere Zeilen;
@@ -767,7 +767,7 @@ Hat die Static Web App eigene Domains (`hosting.customDomains`, Modul `core` aus
 [`onboarding/Initialize-SeedTenant.ps1`](onboarding/Initialize-SeedTenant.ps1) richtet einmal je Subscription und Azure-DevOps-Projekt alles ein, was Seed-Projekte brauchen. Es läuft mit dem `az`-Login einer Person, die Owner der Subscription, Global Administrator (oder Privileged Role Administrator) und Projektadministrator in Azure DevOps ist. Jeder Schritt prüft zuerst und legt nur an, was fehlt; mit `-DryRun` zeigt das Skript nur an, was fehlt.
 
 ```powershell
-git clone --branch v0.26.4 https://github.com/blackforestsentinel/seed-pipelines.git
+git clone --branch v0.27.0 https://github.com/blackforestsentinel/seed-pipelines.git
 cd seed-pipelines
 ./onboarding/Initialize-SeedTenant.ps1 -SubscriptionId <id> `
   -AzureDevOpsOrganization https://dev.azure.com/<org> -AzureDevOpsProject <projekt> `
@@ -797,10 +797,10 @@ Das Verbot trifft auch jede weitere Identität, der „Create tag“ in den Zugr
 **Versionswechsel mit Required template:** Die Prüfung kennt nur die Tags, die sie nennt. Vor dem Merge eines Pull Requests, der `ref` eines Projekts auf einen neuen Tag hebt, den Tag deshalb ergänzen, sonst scheitert der erste Lauf auf `main` an der Prüfung (PR-Läufe nicht, sie nutzen die Service Connection nicht):
 
 ```powershell
-# ergänzt v0.26.4, vorhandene Tags bleiben
-./onboarding/Initialize-SeedTenant.ps1 <Parameter wie beim Onboarding> -SeedPipelinesVersion v0.26.4 -DryRun
+# ergänzt v0.27.0, vorhandene Tags bleiben
+./onboarding/Initialize-SeedTenant.ps1 <Parameter wie beim Onboarding> -SeedPipelinesVersion v0.27.0 -DryRun
 # bzw. für ein migriertes Projekt
-./onboarding/Initialize-SeedProject.ps1 <Parameter wie beim Einrichten> -RequiredTemplateRefs v0.26.3,v0.26.4 -DryRun
+./onboarding/Initialize-SeedProject.ps1 <Parameter wie beim Einrichten> -RequiredTemplateRefs v0.26.4,v0.27.0 -DryRun
 ```
 
 Ohne `-DryRun` wiederholen, dann mergen. Sind alle Projekte umgestellt, entfernt ein Lauf mit `-RequiredTemplateRefs <neuer Tag>` die alten. Von Hand geht es auch: Service Connection, „Approvals and checks“, „Required template“, Eintrag mit dem neuen Ref ergänzen.
@@ -963,7 +963,7 @@ Mit `scriptSource: self` kommt alles, was ein Lauf ausführt, aus dem Scaffold-R
 
 ```bash
 # beim ersten Mal aus einem Checkout von seed-pipelines daneben, im Repo seed-scaffold
-python3 ../seed-pipelines/scripts/scaffold/vendor.py update --ref v0.26.4
+python3 ../seed-pipelines/scripts/scaffold/vendor.py update --ref v0.27.0
 # danach mit der Kopie selbst
 python3 seed/scripts/scaffold/vendor.py update --ref v0.27.0
 # im Review: Branch gegen seed.lock.json und gegen den Tag auf GitHub
@@ -982,9 +982,9 @@ An der Service Connection des Scaffolds bleibt die Branch-Prüfung, erlaubt ist 
 {
   "schema": 1,
   "versions": {
-    "seed-pipelines": { "default": "v0.26.4", "allowed": ["v0.26.3"], "expiring": { "v0.26.2": "2027-03-31" } },
-    "seed-template": { "default": "v0.23.0" },
-    "seed-terraform": { "default": "v0.22.0" }
+    "seed-pipelines": { "default": "v0.27.0", "allowed": ["v0.26.4"], "expiring": { "v0.26.3": "2027-03-31" } },
+    "seed-template": { "default": "v0.24.0" },
+    "seed-terraform": { "default": "v0.23.0" }
   },
   "rules": {
     "approvals": { "required": 1, "requesterCanApprove": true },
@@ -1107,7 +1107,7 @@ resources:
     - repository: seed                    # Name fest: das Template checkt das Repo aus
       type: github
       name: blackforestsentinel/seed-pipelines
-      ref: refs/tags/v0.26.4
+      ref: refs/tags/v0.27.0
       endpoint: github-blackforestsentinel
 
 extends:

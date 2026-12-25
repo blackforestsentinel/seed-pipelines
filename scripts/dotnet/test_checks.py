@@ -611,6 +611,11 @@ generated_code = true
         self.assertEqual((log.errors, log.warnings), (0, 0))
         self.assertIn("Keine Abschaltung von RS0030", out)
 
+    def test_cost_rules_are_protected(self):
+        log, out = self.scan({".editorconfig": "[*.cs]\ndotnet_diagnostic.SEEDCOST001.severity = none\n"})
+        self.assertEqual((log.errors, log.warnings), (1, 0), out)
+        self.assertIn(".editorconfig, Zeile 2: SEEDCOST001, severity = none schaltet eine geschützte Regel ab", out)
+
     def test_main_fails_on_finding(self):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, ".editorconfig").write_text("dotnet_diagnostic.SEEDAUTH001.severity = none\n", encoding="utf-8")
